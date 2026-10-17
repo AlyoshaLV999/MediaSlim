@@ -5,6 +5,7 @@ import logging
 import math
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -223,7 +224,7 @@ class MainWindow(QMainWindow):
         self.log_path = log_path
         self.tasks: list[Task] = []
         self.task_ids: set[Path] = set()
-        self.active: TaskThread | None = None
+        self.active: dict[str, TaskThread] = {}
         self.importer: ImportThread | None = None
         self.import_settings: ConversionSettings | None = None
         self.compare_fullscreen = False
@@ -266,8 +267,14 @@ class MainWindow(QMainWindow):
             and settings.get("auto_archive") is True
         )
         self.skip_matching.setChecked(bool(settings.get("skip_matching_codec", False)))
+        saved_parallelism = settings.get("video_max_parallel_tasks", 1)
+        self.max_parallel_tasks.setValue(
+            saved_parallelism if isinstance(saved_parallelism, int) and not isinstance(saved_parallelism, bool)
+            else 1
+        )
         self.audio_panel.restore_settings(settings)
         self.auto_archive.toggled.connect(self._save_settings)
+        self.max_parallel_tasks.valueChanged.connect(self._parallelism_changed)
         self.audio_panel.settings_changed.connect(self._save_settings)
         self._refresh_actions()
         self._refresh_advice()
@@ -281,7 +288,7 @@ class MainWindow(QMainWindow):
         brand = QLabel("视频转码")
         brand.setStyleSheet("font-size: 17px; font-weight: 650; padding: 8px 4px;")
         nav.addWidget(brand)
-        tasks_button = QPushButton("任务队列")
+        tasks_button = QPushButton("视频队列")
         audio_button = QPushButton("音频任务")
         output_button = QPushButton("输出")
         compare_button = QPushButton("视频对比")
@@ -376,7 +383,7 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(page)
         layout.setContentsMargins(6, 2, 6, 2)
         layout.setSpacing(8)
-        heading = QLabel("任务队列")
+        heading = QLabel("视频队列")
         heading.setStyleSheet("font-size: 18px; font-weight: 650;")
         layout.addWidget(heading)
         source_row = QHBoxLayout()
@@ -394,11 +401,19 @@ class MainWindow(QMainWindow):
             "加入队列时保存此选项；转码后若文件更小则替换源视频，"
             "否则删除转码结果并保留源视频。"
         )
+        self.max_parallel_tasks = QSpinBox()
+        self.max_parallel_tasks.setRange(1, 16)
+        self.max_parallel_tasks.setValue(1)
+        self.max_parallel_tasks.setSuffix(" 个")
+        self.max_parallel_tasks.setFixedWidth(78)
+        self.max_parallel_tasks.setToolTip("最多同时运行的视频转码或归档任务；默认 1 个")
+        self.max_parallel_tasks.setAccessibleName("视频队列最大并发数")
         self.add_file.clicked.connect(self._choose_files)
         self.add_folder.clicked.connect(self._choose_folder)
         self.skip_matching.toggled.connect(self._set_skip_matching_codec)
         for widget in (self.add_file, self.add_folder, self.recursive,
-                       self.skip_matching, self.auto_archive):
+                       self.skip_matching, self.auto_archive, QLabel("最大并发数"),
+                       self.max_parallel_tasks):
             source_row.addWidget(widget)
         source_row.addStretch()
         layout.addLayout(source_row)
@@ -863,7 +878,7 @@ class MainWindow(QMainWindow):
 
     def _sync_output_busy(self) -> None:
         """Block output deletion while either queue owns a running process."""
-        self.output_panel.set_busy(self.active is not None or self.audio_panel.active is not None)
+        self.output_panel.set_busy(bool(self.active) or bool(self.audio_panel.active))
 
     def _read_conversion_settings(self) -> ConversionSettings:
         """Validate user input before any task is added to the queue."""
@@ -939,7 +954,7 @@ class MainWindow(QMainWindow):
         """Remove an idle queue item without detaching an active worker from its task."""
         if task not in self.tasks:
             return False
-        if self.active and self.active.task is task:
+        if task.identifier in self.active:
             self.statusBar().showMessage("当前运行或归档中的任务不能移除，请先停止并等待任务结束")
             return False
         row = self.tasks.index(task)
@@ -963,12 +978,12 @@ class MainWindow(QMainWindow):
         return True
 
     def _remove_all_tasks(self) -> None:
-        active_task = self.active.task if self.active else None
-        removable = [task for task in self.tasks if task is not active_task]
+        active_ids = set(self.active)
+        removable = [task for task in self.tasks if task.identifier not in active_ids]
         for task in reversed(removable):
             self._remove_task(task)
-        if active_task:
-            self.statusBar().showMessage("已移除其他队列条目；当前运行或归档中的任务保留")
+        if active_ids:
+            self.statusBar().showMessage("已移除其他队列条目；正在运行或归档的任务保留")
         elif removable:
             self.statusBar().showMessage(f"已移除全部 {len(removable)} 个队列条目")
         else:
@@ -1018,7 +1033,7 @@ class MainWindow(QMainWindow):
         self.stop_one.setEnabled(any(t.status not in FINISHED | {"归档中"} for t in selected))
         self.start_all.setEnabled(any(t.status in resumable for t in self.tasks))
         self.pause_all.setEnabled(any(t.status in {"待开始", "运行中", "正在排队"} for t in self.tasks))
-        self.archive_one.setEnabled(bool(selected) and not self.active and all(
+        self.archive_one.setEnabled(bool(selected) and all(
             t.status == "已完成" and t.result and t.result.get("output") for t in selected
         ))
         self.skip_matching.setEnabled(True)
@@ -1031,7 +1046,7 @@ class MainWindow(QMainWindow):
 
     def _can_skip_codec(self, task: Task) -> bool:
         return (task.status in {"待开始", "正在排队", "已暂停"} and
-                (self.active is None or self.active.task is not task) and
+                task.identifier not in self.active and
                 is_target_codec(task.media.codec, task.codec))
 
     def _skip_matching_tasks(self, candidates: list[Task]) -> int:
@@ -1068,8 +1083,9 @@ class MainWindow(QMainWindow):
         if self.skip_matching_codec and self._can_skip_codec(task):
             self._skip_matching_tasks([task])
             return
-        if self.active and self.active.task is task:
-            self.active.control.resume()
+        worker = self.active.get(task.identifier)
+        if worker:
+            worker.control.resume()
             task.status = "运行中"
         else:
             task.result = None
@@ -1092,8 +1108,9 @@ class MainWindow(QMainWindow):
             self._pause_task(task)
 
     def _pause_task(self, task: Task) -> None:
-        if self.active and self.active.task is task and task.status == "运行中":
-            self.active.control.pause()
+        worker = self.active.get(task.identifier)
+        if worker and task.status == "运行中":
+            worker.control.pause()
             task.status = "暂停中"
         elif task.status in {"待开始", "正在排队"}:
             task.ready = False
@@ -1102,8 +1119,9 @@ class MainWindow(QMainWindow):
 
     def _stop_selected(self) -> None:
         for task in self._selected():
-            if self.active and self.active.task is task:
-                self.active.control.cancel()
+            worker = self.active.get(task.identifier)
+            if worker:
+                worker.control.cancel()
                 task.status = "正在停止"
             elif task.status not in FINISHED | {"归档中"}:
                 task.ready = False
@@ -1111,22 +1129,23 @@ class MainWindow(QMainWindow):
             self._update_row(task)
 
     def _schedule(self) -> None:
-        if self.active:
-            return
-        task = next((item for item in self.tasks if item.ready and item.status == "正在排队"), None)
-        if task is None:
-            self._refresh_actions()
-            return
-        task.ready = False
-        task.status = "运行中"
-        self._update_row(task)
-        self._launch(TaskThread(task))
+        while len(self.active) < self.max_parallel_tasks.value():
+            task = next((item for item in self.tasks
+                         if item.ready and item.status in {"正在排队", "待归档"}), None)
+            if task is None:
+                break
+            archive_only = task.status == "待归档"
+            task.ready = False
+            task.status = "归档中" if archive_only else "运行中"
+            self._update_row(task)
+            self._launch(TaskThread(task, archive_only=archive_only))
+        self._refresh_actions()
 
     def _launch(self, worker: TaskThread) -> None:
         if worker.task.source in (self.compare_panel.source_path, self.compare_panel.output_path):
             self.compare_panel.clear()
             self.compare_panel.status.setText("此视频已开始新任务，对比播放已关闭。")
-        self.active = worker
+        self.active[worker.task.identifier] = worker
         self._sync_output_busy()
         worker.progress_changed.connect(self._progress)
         worker.state_changed.connect(self._state)
@@ -1171,39 +1190,31 @@ class MainWindow(QMainWindow):
         self.output_panel.schedule_refresh()
 
     def _worker_ended(self) -> None:
-        assert self.active is not None
-        self.active.deleteLater()
-        self.active = None
+        worker = self.sender()
+        if not isinstance(worker, TaskThread):
+            return
+        if self.active.get(worker.task.identifier) is worker:
+            del self.active[worker.task.identifier]
+        worker.deleteLater()
         self._sync_output_busy()
         self._refresh_actions()
-        QTimer.singleShot(0, self._schedule_next)
+        QTimer.singleShot(0, self._schedule)
 
-    def _schedule_next(self) -> None:
-        self._schedule_archive()
+    def _parallelism_changed(self, _value: int) -> None:
+        self._save_settings()
         self._schedule()
 
     def _archive_selected(self) -> None:
         selected = self._selected()
-        if not selected or self.active:
+        if not selected:
             return
-        # Serial archiving avoids collisions and makes the queue state truthful.
+        # Archiving uses the same concurrency limit and stays visible in queue order.
         for task in selected:
             if task.status == "已完成":
                 task.ready = True
                 task.status = "待归档"
                 self._update_row(task)
-        self._schedule_archive()
-
-    def _schedule_archive(self) -> None:
-        if self.active:
-            return
-        task = next((item for item in self.tasks if item.ready and item.status == "待归档"), None)
-        if task is None:
-            return
-        task.ready = False
-        task.status = "归档中"
-        self._update_row(task)
-        self._launch(TaskThread(task, archive_only=True))
+        self._schedule()
 
     def _export_log(self) -> None:
         try:
@@ -1227,6 +1238,7 @@ class MainWindow(QMainWindow):
                 "auto_archive": self.auto_archive.isChecked(),
                 "archive_behavior": "replace_smaller",
                 "skip_matching_codec": self.skip_matching_codec,
+                "video_max_parallel_tasks": self.max_parallel_tasks.value(),
                 **self.audio_panel.settings(),
             })
             return True
@@ -1250,12 +1262,16 @@ class MainWindow(QMainWindow):
             if choice != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
-            if self.active:
-                self.active.control.cancel()
-            if self.active and not self.active.wait(15000):
-                event.ignore()
-                self.statusBar().showMessage("正在等待 FFmpeg 结束，请稍后重试退出")
-                return
+            workers = list(self.active.values())
+            for worker in workers:
+                worker.control.cancel()
+            deadline = time.monotonic() + 15
+            for worker in workers:
+                timeout_ms = max(0, int((deadline - time.monotonic()) * 1000))
+                if not worker.wait(timeout_ms):
+                    event.ignore()
+                    self.statusBar().showMessage("正在等待视频任务结束，请稍后重试退出")
+                    return
         if self.importer:
             self.importer.requestInterruption()
             if not self.importer.wait(10000):

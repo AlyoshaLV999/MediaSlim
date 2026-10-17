@@ -2,6 +2,7 @@
 
 import logging
 import math
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from collections.abc import Callable
@@ -222,7 +223,7 @@ class AudioPanel(QWidget):
         self.task_ids: set[Path] = set()
         self.importer: AudioImportThread | None = None
         self.import_error = ""
-        self.active: AudioWorker | None = None
+        self.active: dict[str, AudioWorker] = {}
         self._closing = False
         self.skip_matching_format_enabled = False
         layout = QVBoxLayout(self)
@@ -244,17 +245,27 @@ class AudioPanel(QWidget):
             "加入队列时保存此选项；输出更小则替换源音频，"
             "否则删除转码结果并保留源音频。"
         )
+        self.max_parallel_tasks = QSpinBox()
+        self.max_parallel_tasks.setRange(1, 16)
+        self.max_parallel_tasks.setValue(1)
+        self.max_parallel_tasks.setSuffix(" 个")
+        self.max_parallel_tasks.setFixedWidth(78)
+        self.max_parallel_tasks.setToolTip("最多同时运行的音频转码任务；默认 1 个")
+        self.max_parallel_tasks.setAccessibleName("音频任务最大并发数")
         source_row.addWidget(self.add_files)
         source_row.addWidget(self.add_folder)
         source_row.addWidget(self.recursive)
         source_row.addWidget(self.skip_matching)
         source_row.addWidget(self.auto_archive)
+        source_row.addWidget(QLabel("最大并发数"))
+        source_row.addWidget(self.max_parallel_tasks)
         source_row.addStretch()
         layout.addLayout(source_row)
         self.add_files.clicked.connect(self._choose_files)
         self.add_folder.clicked.connect(self._choose_folder)
         self.auto_archive.toggled.connect(lambda _checked: self.settings_changed.emit())
         self.skip_matching.toggled.connect(self._set_skip_matching_format)
+        self.max_parallel_tasks.valueChanged.connect(self._parallelism_changed)
 
         settings = QGroupBox("音频输出参数 · 加入队列时生效")
         settings_layout = QVBoxLayout(settings)
@@ -392,6 +403,10 @@ class AudioPanel(QWidget):
         self.auto_archive.setChecked(values.get("audio_archive_behavior") == "replace_smaller"
                                      and values.get("audio_auto_archive") is True)
         self.skip_matching.setChecked(values.get("audio_skip_matching_format", False) is True)
+        parallelism = values.get("audio_max_parallel_tasks", 1)
+        self.max_parallel_tasks.setValue(
+            parallelism if isinstance(parallelism, int) and not isinstance(parallelism, bool) else 1
+        )
         if isinstance(key, str) and key in self.format_buttons:
             self.format_buttons[key].setChecked(True)
         sample = values.get("audio_sample_rate")
@@ -416,6 +431,7 @@ class AudioPanel(QWidget):
             "audio_auto_archive": self.auto_archive.isChecked(),
             "audio_archive_behavior": "replace_smaller",
             "audio_skip_matching_format": self.skip_matching.isChecked(),
+            "audio_max_parallel_tasks": self.max_parallel_tasks.value(),
             "audio_format": self._format_key(),
             "audio_sample_rate": self._selected_sample_rate(),
             "audio_bitrate_kbps": self._selected_bitrate(),
@@ -611,7 +627,7 @@ class AudioPanel(QWidget):
             outcome.show_progress(task)
         remove = self.table.cellWidget(row, 4)
         if isinstance(remove, QPushButton):
-            remove.setEnabled(not (self.active and self.active.task is task))
+            remove.setEnabled(task.identifier not in self.active)
         self._refresh_actions()
 
     def _refresh_actions(self) -> None:
@@ -625,8 +641,7 @@ class AudioPanel(QWidget):
                                      for task in selected))
         self.start_all.setEnabled(any(task.status in resumable for task in self.tasks))
         self.pause_all.setEnabled(any(task.status in pauseable for task in self.tasks))
-        self.remove_all.setEnabled(any(not (self.active and self.active.task is task)
-                                       for task in self.tasks))
+        self.remove_all.setEnabled(any(task.identifier not in self.active for task in self.tasks))
 
     def _is_same_format(self, task: AudioTask) -> bool:
         target_codecs = {
@@ -638,7 +653,7 @@ class AudioPanel(QWidget):
 
     def _can_skip_format(self, task: AudioTask) -> bool:
         return (task.status in {"待开始", "正在排队", "已暂停"} and
-                (self.active is None or self.active.task is not task) and
+                task.identifier not in self.active and
                 self._is_same_format(task))
 
     def _skip_matching_tasks(self, candidates: list[AudioTask]) -> int:
@@ -662,9 +677,13 @@ class AudioPanel(QWidget):
             self._skip_matching_tasks(self._selected() or self.tasks)
             self._schedule()
 
+    def _parallelism_changed(self, _value: int) -> None:
+        self.settings_changed.emit()
+        self._schedule()
+
     def _remove_task(self, task: AudioTask) -> bool:
         """Drop a non-running row only; files on disk remain untouched."""
-        if self.active and self.active.task is task:
+        if task.identifier in self.active:
             self.status_message.emit("当前音频任务运行时不能移除，请先停止")
             return False
         try:
@@ -691,8 +710,9 @@ class AudioPanel(QWidget):
             if self.skip_matching_format_enabled and self._can_skip_format(task):
                 self._skip_matching_tasks([task])
                 continue
-            if self.active and self.active.task is task:
-                self.active.control.resume()
+            worker = self.active.get(task.identifier)
+            if worker:
+                worker.control.resume()
                 task.status = "运行中"
             else:
                 task.ready = True
@@ -709,8 +729,9 @@ class AudioPanel(QWidget):
 
     def _pause(self, tasks: list[AudioTask]) -> None:
         for task in list(tasks):
-            if self.active and self.active.task is task and task.status == "运行中":
-                self.active.control.pause()
+            worker = self.active.get(task.identifier)
+            if worker and task.status == "运行中":
+                worker.control.pause()
                 task.status = "暂停中"
             elif task.status in {"待开始", "正在排队"}:
                 task.ready = False
@@ -719,8 +740,9 @@ class AudioPanel(QWidget):
 
     def _stop(self, tasks: list[AudioTask]) -> None:
         for task in list(tasks):
-            if self.active and self.active.task is task:
-                self.active.control.cancel()
+            worker = self.active.get(task.identifier)
+            if worker:
+                worker.control.cancel()
                 task.status = "正在停止"
             elif task.status not in {"已完成", "已归档", "已跳过", "失败", "已停止", "输出已删除"}:
                 task.ready = False
@@ -729,23 +751,25 @@ class AudioPanel(QWidget):
             self._update_row(task)
 
     def _schedule(self) -> None:
-        if self.active or self._closing:
+        if self._closing:
             return
-        task = next((item for item in self.tasks if item.ready and item.status == "正在排队"), None)
-        if not task:
-            self._refresh_actions()
-            return
-        task.ready = False
-        task.status = "运行中"
-        self._update_row(task)
-        worker = AudioWorker(task)
-        self.active = worker
-        self.activity_changed.emit()
-        worker.progress_changed.connect(self._progress)
-        worker.state_changed.connect(self._state)
-        worker.result_ready.connect(self._result)
-        worker.finished.connect(self._worker_finished)
-        worker.start()
+        while len(self.active) < self.max_parallel_tasks.value():
+            task = next((item for item in self.tasks
+                         if item.ready and item.status == "正在排队"), None)
+            if not task:
+                break
+            task.ready = False
+            task.status = "运行中"
+            self._update_row(task)
+            worker = AudioWorker(task)
+            self.active[task.identifier] = worker
+            self.activity_changed.emit()
+            worker.progress_changed.connect(self._progress)
+            worker.state_changed.connect(self._state)
+            worker.result_ready.connect(self._result)
+            worker.finished.connect(self._worker_finished)
+            worker.start()
+        self._refresh_actions()
 
     def _progress(self, identifier: str, percent: int, elapsed: float,
                   speed: float, remaining: float, bitrate: float) -> None:
@@ -789,18 +813,26 @@ class AudioPanel(QWidget):
                 self._update_row(task)
 
     def _worker_finished(self) -> None:
-        if self.active:
-            self.active.deleteLater()
-            self.active = None
+        worker = self.sender()
+        if not isinstance(worker, AudioWorker):
+            return
+        if self.active.get(worker.task.identifier) is worker:
+            del self.active[worker.task.identifier]
+        worker.deleteLater()
+        if not self.active:
             self.activity_changed.emit()
         self._schedule()
 
     def shutdown(self) -> bool:
         """Stop owned workers before their widgets can be destroyed."""
         self._closing = True
-        if self.active:
-            self.active.control.cancel()
-            if not self.active.wait(15000):
+        workers = list(self.active.values())
+        for worker in workers:
+            worker.control.cancel()
+        deadline = time.monotonic() + 15
+        for worker in workers:
+            timeout_ms = max(0, int((deadline - time.monotonic()) * 1000))
+            if not worker.wait(timeout_ms):
                 self._closing = False
                 return False
         if self.importer:
