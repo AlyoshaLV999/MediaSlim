@@ -870,8 +870,12 @@ class MainWindow(QMainWindow):
             return False
         row = self.tasks.index(task)
         task.ready = False
-        self.tasks.pop(row)
-        self.table.removeRow(row)
+        self.table.blockSignals(True)
+        try:
+            self.tasks.pop(row)
+            self.table.removeRow(row)
+        finally:
+            self.table.blockSignals(False)
         self.task_ids.discard(task.source)
         self.output_panel.set_sources(self.task_ids)
         if task.source in (self.compare_panel.source_path, self.compare_panel.output_path):
