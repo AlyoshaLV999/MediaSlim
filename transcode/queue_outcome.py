@@ -1,0 +1,169 @@
+"""Compact queue progress and completed-result presentation."""
+
+import math
+from pathlib import Path
+from typing import Protocol
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QResizeEvent
+from PySide6.QtWidgets import (
+    QHBoxLayout, QLabel, QLineEdit, QProgressBar, QSizePolicy, QStackedWidget,
+    QVBoxLayout, QWidget,
+)
+
+from .media_info import VideoInfo, format_media_size
+
+
+class ProgressData(Protocol):
+    """The task fields needed to paint progress without owning queue state."""
+
+    progress: int
+    elapsed_seconds: float
+    remaining_seconds: float | None
+    encode_speed: float
+    output_bitrate_bps: float
+    media: VideoInfo
+
+
+def _duration(seconds: float) -> str:
+    total = max(0, int(seconds))
+    hours, remainder = divmod(total, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
+
+
+def _bitrate(bitrate: float) -> str:
+    return f"{bitrate / 1_000_000:.2f} Mbps" if bitrate >= 1_000_000 else f"{bitrate / 1_000:.0f} kbps"
+
+
+class ElidedLabel(QLabel):
+    """Keep one-line queue metrics readable while exposing their complete text."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.full_text = ""
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
+    def set_full_text(self, value: str) -> None:
+        self.full_text = value
+        self.setToolTip(value)
+        self._elide()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._elide()
+
+    def _elide(self) -> None:
+        available = max(0, self.contentsRect().width())
+        text = self.fontMetrics().elidedText(
+            self.full_text, Qt.TextElideMode.ElideRight, available,
+        )
+        if text != self.text():
+            self.setText(text)
+
+
+class QueueOutcomeWidget(QStackedWidget):
+    """Show an uncluttered progress summary or a copyable output location."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        progress_page = QWidget()
+        progress_layout = QVBoxLayout(progress_page)
+        progress_layout.setContentsMargins(6, 4, 6, 4)
+        progress_layout.setSpacing(3)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.progress_bar.setFixedHeight(22)
+        self.primary = ElidedLabel()
+        self.primary.setStyleSheet("font-weight: 600; color: #17212d;")
+        self.secondary = ElidedLabel()
+        self.secondary.setStyleSheet("color: #34465a;")
+        progress_layout.addWidget(self.progress_bar)
+        progress_layout.addWidget(self.primary)
+        progress_layout.addWidget(self.secondary)
+        progress_layout.addStretch()
+        self.addWidget(progress_page)
+
+        result_page = QWidget()
+        result_layout = QVBoxLayout(result_page)
+        result_layout.setContentsMargins(6, 4, 6, 4)
+        result_layout.setSpacing(4)
+        self.result_name = ElidedLabel()
+        self.result_name.setStyleSheet("font-weight: 600; color: #17212d;")
+        result_layout.addWidget(self.result_name)
+        self.location_row = QWidget()
+        location_layout = QHBoxLayout(self.location_row)
+        location_layout.setContentsMargins(0, 0, 0, 0)
+        location_layout.setSpacing(4)
+        location_layout.addWidget(QLabel("位置"))
+        self.location = QLineEdit()
+        self.location.setReadOnly(True)
+        self.location.setAccessibleName("输出文件完整路径，可选择复制")
+        self.location.setFixedHeight(26)
+        location_layout.addWidget(self.location, 1)
+        result_layout.addWidget(self.location_row)
+        self.result_message = QLabel()
+        self.result_message.setWordWrap(True)
+        self.result_message.setTextFormat(Qt.TextFormat.PlainText)
+        result_layout.addWidget(self.result_message)
+        result_layout.addStretch()
+        self.addWidget(result_page)
+
+    def show_progress(self, task: ProgressData) -> None:
+        """Show progress and two stable lines; retain complete metrics in tooltips."""
+        self.progress_bar.setValue(max(0, min(task.progress, 100)))
+        elapsed = task.elapsed_seconds
+        if not math.isfinite(elapsed) or elapsed <= 0:
+            self.primary.set_full_text("等待转码进度…")
+            self.secondary.set_full_text("")
+            self.secondary.hide()
+        else:
+            speed = (f"{task.encode_speed:.2f}×" if math.isfinite(task.encode_speed)
+                     and task.encode_speed > 0 else "计算中")
+            remaining = (self._remaining(task.remaining_seconds))
+            self.primary.set_full_text(
+                f"剩余 {remaining}  ·  速度 {speed}  ·  已用 {_duration(elapsed)}"
+            )
+            bitrate = task.output_bitrate_bps
+            if math.isfinite(bitrate) and bitrate > 0:
+                summary = f"当前输出均码 {_bitrate(bitrate)}"
+                duration = task.media.duration_seconds
+                if duration and math.isfinite(duration):
+                    projection = bitrate * duration / 8
+                    if math.isfinite(projection):
+                        summary += f"  ·  按当前速率外推 {format_media_size(projection)}"
+                self.secondary.set_full_text(summary)
+                self.secondary.setToolTip(
+                    summary + "。当前均码由已生成文件大小和已转码时长计算；外推会随画面复杂度变化。"
+                )
+                self.secondary.show()
+            else:
+                self.secondary.set_full_text("")
+                self.secondary.hide()
+        self.setCurrentIndex(0)
+
+    @staticmethod
+    def _remaining(seconds: float | None) -> str:
+        if seconds is None or not math.isfinite(seconds) or seconds < 0:
+            return "未知"
+        return _duration(seconds)
+
+    def show_result(self, output: Path | None, message: str) -> None:
+        """Emphasize the file name; keep the full path selectable and copyable."""
+        if output is not None:
+            self.result_name.set_full_text(output.name)
+            self.location.setText(str(output))
+            self.location.setCursorPosition(0)
+            self.location.setToolTip(str(output))
+            self.location_row.show()
+            self.result_message.hide()
+        else:
+            self.result_name.set_full_text("无输出文件")
+            self.location.clear()
+            self.location_row.hide()
+            self.result_message.setText(message or "任务未生成输出文件")
+            self.result_message.setToolTip(message)
+            self.result_message.show()
+        self.setCurrentIndex(1)

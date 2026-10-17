@@ -90,18 +90,30 @@ def probe_media(path: Path, timeout: float = 10) -> VideoInfo:
     )
 
 
+def format_media_size(size_bytes: int | float) -> str:
+    """Render source and projected byte counts with a useful unit at any size."""
+    try:
+        value = float(size_bytes)
+    except (TypeError, ValueError, OverflowError):
+        return "大小未知"
+    if not math.isfinite(value) or value < 0:
+        return "大小未知"
+    if value == 0:
+        return "0 B"
+    unit = "B"
+    for candidate in ("KB", "MB", "GB", "TB"):
+        if value < 1024:
+            break
+        value /= 1024
+        unit = candidate
+    return f"{value:.0f} {unit}" if value >= 10 else f"{value:.1f} {unit}"
+
+
 def media_badges(info: VideoInfo) -> list[tuple[str, str]]:
     """Return compact text and high-contrast background pairs for a queue row."""
     badges: list[tuple[str, str]] = []
     if info.size_bytes is not None:
-        value = float(info.size_bytes)
-        unit = "B"
-        for candidate in ("KB", "MB", "GB", "TB"):
-            if value < 1024:
-                break
-            value /= 1024
-            unit = candidate
-        badges.append((f"{value:.0f} {unit}" if value >= 10 else f"{value:.1f} {unit}", "#dcecfb"))
+        badges.append((format_media_size(info.size_bytes), "#dcecfb"))
     if info.fps:
         badges.append((f"{info.fps:g} fps", "#e3f4e7"))
     if info.bitrate_bps:

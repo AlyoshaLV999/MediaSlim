@@ -320,20 +320,19 @@ def parse_bitrate(bitrate: str) -> Optional[float]:
     :param bitrate: 码率字符串，如 "4M"、"4000k"、"1500000"。
     :return: 比特每秒数值；格式无效时返回 None。
     """
-    match = _BITRATE_PATTERN.match(bitrate.strip())
+    normalized = bitrate.strip()
+    if len(normalized) > 64:
+        return None
+    match = _BITRATE_PATTERN.match(normalized)
     if not match:
         return None
     value = float(match.group(1))
     if not math.isfinite(value) or value <= 0:
         return None
     unit = match.group(2).lower()
-    if unit == "k":
-        return value * 1000
-    if unit == "m":
-        return value * 1000 * 1000
-    if unit == "g":
-        return value * 1000 * 1000 * 1000
-    return value
+    multiplier = {"k": 1000, "m": 1000 ** 2, "g": 1000 ** 3}.get(unit, 1)
+    result = value * multiplier
+    return result if math.isfinite(result) else None
 
 
 def get_source_video_bitrate(info: dict, input_path: Path) -> Optional[float]:

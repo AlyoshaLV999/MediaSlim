@@ -10,15 +10,16 @@ from pathlib import Path
 from uuid import uuid4
 
 from PySide6.QtCore import QThread, Qt, QTimer, Signal, QUrl, QSize
-from PySide6.QtGui import QCloseEvent, QDesktopServices, QIcon, QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import QCloseEvent, QDesktopServices, QIcon, QKeySequence, QPixmap, QResizeEvent, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QGroupBox, QHBoxLayout,
-    QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton,
+    QApplication, QBoxLayout, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QGroupBox, QHBoxLayout,
+    QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
     QScrollArea, QSpinBox, QStackedWidget, QTableWidget, QTableWidgetItem, QTextBrowser, QVBoxLayout,
     QWidget, QHeaderView, QAbstractItemView,
 )
 
 from .archive import archive_transcoded_videos
+from .compression_advice import build_compression_advice
 try:
     from .compare_view import ComparePanel
     COMPARE_AVAILABLE = True
@@ -64,6 +65,7 @@ from .process import ProcessControl, transcode_video
 from .presets import METHOD_PRESETS
 from .guide import guide_markdown
 from .output_view import OutputPanel
+from .queue_outcome import QueueOutcomeWidget
 from .video_cell import VideoCellDelegate
 from .settings import data_directory, export_log, load_settings, save_settings, setup_logging
 
@@ -254,6 +256,7 @@ class MainWindow(QMainWindow):
         self.preserve_source.setChecked(bool(settings.get("preserve_source", True)))
         self.skip_matching.setChecked(bool(settings.get("skip_matching_codec", False)))
         self._refresh_actions()
+        self._refresh_advice()
 
     def _build_ui(self) -> None:
         host = QWidget()
@@ -480,7 +483,35 @@ class MainWindow(QMainWindow):
         self.bitrate_choices.button(0).setChecked(True)
         self.bitrate_choices.idClicked.connect(self._select_bitrate)
         tuning_layout.addLayout(bitrate_row)
-        controls_layout.addWidget(tuning)
+        self.tuning_advice_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self.tuning_advice_layout.setSpacing(8)
+        self.tuning_advice_layout.addWidget(tuning, 3)
+        advice = QGroupBox("建议 · 选中视频")
+        advice.setMinimumWidth(220)
+        advice_layout = QVBoxLayout(advice)
+        advice_layout.setContentsMargins(10, 16, 10, 8)
+        advice_layout.setSpacing(6)
+        self.advice_source = QLabel()
+        self.advice_source.setWordWrap(True)
+        self.advice_source.setTextFormat(Qt.TextFormat.PlainText)
+        self.advice_source.setStyleSheet("font-weight: 600; color: #17212d;")
+        self.advice_recommendation = QLabel()
+        self.advice_recommendation.setWordWrap(True)
+        self.advice_recommendation.setTextFormat(Qt.TextFormat.PlainText)
+        self.advice_expectation = QLabel()
+        self.advice_expectation.setWordWrap(True)
+        self.advice_expectation.setTextFormat(Qt.TextFormat.PlainText)
+        self.advice_expectation.setStyleSheet("color: #34465a;")
+        advice_heading = QLabel("建议设置")
+        advice_heading.setStyleSheet("font-weight: 600; color: #17212d;")
+        expectation_heading = QLabel("体积与画质预期")
+        expectation_heading.setStyleSheet("font-weight: 600; color: #17212d;")
+        for widget in (self.advice_source, advice_heading, self.advice_recommendation,
+                       expectation_heading, self.advice_expectation):
+            advice_layout.addWidget(widget)
+        advice_layout.addStretch()
+        self.tuning_advice_layout.addWidget(advice, 2)
+        controls_layout.addLayout(self.tuning_advice_layout)
 
         archive_row = QHBoxLayout()
         archive_row.setSpacing(12)
@@ -512,6 +543,14 @@ class MainWindow(QMainWindow):
         self.table.setIconSize(QSize(96, 54))
         self.table.setItemDelegateForColumn(0, VideoCellDelegate(self.table))
         self.table.itemSelectionChanged.connect(self._refresh_actions)
+        self.table.itemSelectionChanged.connect(self._refresh_advice)
+        for signal in (
+            self.codec.idClicked, self.method.idClicked, self.profile.currentIndexChanged,
+            self.crf.valueChanged, self.speed_preset.currentIndexChanged,
+            self.fps_choices.idClicked, self.fps.valueChanged,
+            self.bitrate_choices.idClicked, self.max_bitrate.textChanged,
+        ):
+            signal.connect(self._refresh_advice)
         layout.addWidget(self.table, 1)
         actions = QHBoxLayout()
         self.start_one = QPushButton("▶ 开始")
@@ -795,26 +834,7 @@ class MainWindow(QMainWindow):
         self.table.setItem(row, 0, title)
         for column in (1,):
             self.table.setItem(row, column, QTableWidgetItem())
-        progress = QProgressBar()
-        progress.setRange(0, 100)
-        progress.setValue(0)
-        progress.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        progress_info = QLabel()
-        progress_info.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        progress_info.setWordWrap(True)
-        result = QLabel()
-        result.setWordWrap(True)
-        result.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        progress_result = QStackedWidget()
-        progress_widget = QWidget()
-        progress_layout = QVBoxLayout(progress_widget)
-        progress_layout.setContentsMargins(0, 0, 0, 0)
-        progress_layout.setSpacing(2)
-        progress_layout.addWidget(progress)
-        progress_layout.addWidget(progress_info)
-        progress_result.addWidget(progress_widget)
-        progress_result.addWidget(result)
-        self.table.setCellWidget(row, 2, progress_result)
+        self.table.setCellWidget(row, 2, QueueOutcomeWidget())
         self._update_row(task)
         if self.skip_matching_codec and self._can_skip_codec(task):
             self._skip_matching_tasks([task])
@@ -823,29 +843,38 @@ class MainWindow(QMainWindow):
     def _selected(self) -> list[Task]:
         return [self.tasks[index.row()] for index in self.table.selectionModel().selectedRows()]
 
+    def _refresh_advice(self, *_args: object) -> None:
+        """Explain the selected source against controls that affect new tasks."""
+        selected = self._selected()
+        if len(selected) != 1:
+            self.advice_source.setText("选择一条队列视频" if not selected else f"已选 {len(selected)} 条视频")
+            self.advice_source.setToolTip("")
+            self.advice_recommendation.setText("根据源编码、分辨率、帧率与码率显示针对性建议。")
+            self.advice_expectation.setText("请选择单个视频；体积与画质仍需短片试转验证。")
+            return
+        task = selected[0]
+        advice = build_compression_advice(
+            task.media, self._codec_name(), self._method_key(), self.crf.value(),
+            self._selected_fps(), self._selected_bitrate(), self.speed_preset.currentText(),
+        )
+        self.advice_source.setText(f"{task.source.name}\n{advice.source}")
+        self.advice_source.setToolTip(str(task.source))
+        self.advice_recommendation.setText(advice.recommendation)
+        self.advice_expectation.setText(
+            advice.expectation + "\n当前界面设置仅用于新加入的任务；已入队任务保留原参数。"
+        )
+
     def _update_row(self, task: Task) -> None:
         row = self.tasks.index(task)
         self.table.item(row, 1).setText(task.status)
         self.table.item(row, 1).setToolTip(task.result.get("message", "") if task.result else task.status)
-        progress_result = self.table.cellWidget(row, 2)
-        assert isinstance(progress_result, QStackedWidget)
-        progress = progress_result.widget(0)
-        result_label = progress_result.widget(1)
-        assert isinstance(progress, QWidget) and isinstance(result_label, QLabel)
-        progress_bar = progress.findChild(QProgressBar)
-        progress_info = progress.findChild(QLabel)
-        assert progress_bar is not None and progress_info is not None
-        progress_bar.setValue(task.progress)
-        self._update_progress_tags(task, progress_info)
+        outcome = self.table.cellWidget(row, 2)
+        assert isinstance(outcome, QueueOutcomeWidget)
         if task.result:
             output = task.result.get("archived_to") or task.result.get("output")
-            result_label.setText(str(output) if output else task.result.get("message", ""))
-            result_label.setToolTip(task.result.get("message", ""))
-            progress_result.setCurrentWidget(result_label)
+            outcome.show_result(output, task.result.get("message", ""))
         else:
-            result_label.clear()
-            result_label.setToolTip("")
-            progress_result.setCurrentWidget(progress)
+            outcome.show_progress(task)
         self._refresh_actions()
 
     def _refresh_actions(self) -> None:
@@ -914,6 +943,10 @@ class MainWindow(QMainWindow):
         else:
             task.result = None
             task.progress = 0
+            task.elapsed_seconds = 0.0
+            task.remaining_seconds = None
+            task.encode_speed = 0.0
+            task.output_bitrate_bps = 0.0
             task.ready = True
             task.status = "正在排队"
             self._refresh_comparison_pairs()
@@ -969,67 +1002,6 @@ class MainWindow(QMainWindow):
         worker.result_ready.connect(self._result)
         worker.finished.connect(self._worker_ended)
         worker.start()
-
-    @staticmethod
-    def _format_duration(seconds: float) -> str:
-        total = max(0, int(seconds))
-        hours, remainder = divmod(total, 3600)
-        minutes, seconds = divmod(remainder, 60)
-        return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
-
-    @staticmethod
-    def _format_size(size_bytes: float) -> str:
-        value = max(0.0, size_bytes)
-        unit = "B"
-        for candidate in ("KB", "MB", "GB", "TB"):
-            if value < 1024:
-                break
-            value /= 1024
-            unit = candidate
-        return f"{value:.1f} {unit}"
-
-    @staticmethod
-    def _format_bitrate(bitrate: float) -> str:
-        if bitrate >= 1_000_000:
-            return f"{bitrate / 1_000_000:.2f} Mbps"
-        return f"{bitrate / 1_000:.0f} kbps"
-
-    def _update_progress_tags(self, task: Task, label: QLabel) -> None:
-        if task.elapsed_seconds <= 0:
-            tags = ([ ("转码中 · 速度计算中…", "#e9edf2") ]
-                    if task.status in {"运行中", "已暂停", "暂停中"} else [])
-        else:
-            tags = [
-                (f"速度 {task.encode_speed:.2f}x", "#e3f4e7"),
-                (f"已用 {self._format_duration(task.elapsed_seconds)}", "#e9edf2"),
-                (f"剩余 {self._format_duration(task.remaining_seconds)}"
-                 if task.remaining_seconds is not None else "剩余 未知", "#e9edf2"),
-            ]
-            if task.output_bitrate_bps > 0:
-                rate_color = "#dff3e4"
-                source_rate = (
-                    task.media.size_bytes * 8 / task.media.duration_seconds
-                    if task.media.size_bytes and task.media.duration_seconds else None
-                )
-                if source_rate:
-                    rate_color = "#dff3e4" if task.output_bitrate_bps < source_rate else "#fde2e2"
-                label.setToolTip(
-                    "输出平均码率按当前输出大小 ÷ 已转码时长估算；颜色与视频列的源平均码率比较。"
-                )
-                tags.append((f"当前输出码率 {self._format_bitrate(task.output_bitrate_bps)}", rate_color))
-            duration = task.media.duration_seconds
-            if duration and task.output_bitrate_bps > 0:
-                predicted_size = task.output_bitrate_bps * duration / 8
-                tags.append((f"预计成品 {self._format_size(predicted_size)}", "#dcecfb"))
-        html = " ".join(
-            f'<span style="background-color:{color}; border:1px solid #a8b3bf; '
-            f'border-radius:5px; padding:2px 6px; white-space:nowrap">{text}</span>'
-            for text, color in tags
-        )
-        label.setTextFormat(Qt.TextFormat.RichText)
-        label.setText(html)
-        if not task.output_bitrate_bps:
-            label.setToolTip("当前输出码率按已生成文件大小 ÷ 已转码时长估算；预计成品大小按当前码率外推。")
 
     def _progress(self, identifier: str, percent: int, elapsed: float,
                   speed: float, remaining: float, output_bitrate: float) -> None:
@@ -1128,6 +1100,15 @@ class MainWindow(QMainWindow):
         except OSError as error:
             LOG.exception("Cannot save settings")
             self.statusBar().showMessage(f"设置保存失败：{error}")
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        """Place advice under the controls when the work area is narrow."""
+        super().resizeEvent(event)
+        if hasattr(self, "tuning_advice_layout"):
+            direction = (QBoxLayout.Direction.LeftToRight if self.width() >= 1050
+                         else QBoxLayout.Direction.TopToBottom)
+            if self.tuning_advice_layout.direction() != direction:
+                self.tuning_advice_layout.setDirection(direction)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self.active:
