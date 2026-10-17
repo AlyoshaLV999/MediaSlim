@@ -1,6 +1,5 @@
 """Audio probing, validated encoding options, and safe single-file conversion."""
 
-import errno
 import json
 import logging
 import math
@@ -13,6 +12,7 @@ from pathlib import Path
 from collections.abc import Iterator
 from typing import Callable
 
+from .archive import _publish_unoccupied as _publish_audio
 from .core import UserCancelled
 from .process import ProcessControl, run_ffmpeg_with_progress
 
@@ -43,16 +43,59 @@ AUDIO_FORMATS: dict[str, AudioFormat] = {
     "flac": AudioFormat("FLAC · 无损", ".flac", "flac", "flac", False),
     "wav": AudioFormat("WAV · PCM", ".wav", "pcm_s16le", "wav", False),
 }
-SAMPLE_RATES = (8000, 12000, 16000, 22050, 24000, 32000, 44100, 48000)
-LOSSY_BITRATES_KBPS = (64, 96, 128, 160, 192, 256, 320)
+# Common button values. Numeric custom values are accepted where the encoder allows them.
+SAMPLE_RATES = (8000, 16000, 22050, 32000, 44100, 48000, 96000)
+LOSSY_BITRATES_KBPS = (32, 64, 96, 128, 192, 256, 320, 512)
+MIN_SAMPLE_RATE = 8000
+MAX_SAMPLE_RATE = 96000
 FORMAT_SAMPLE_RATES: dict[str, tuple[int, ...]] = {
+    "mp3": (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000),
     "opus": (48000,),
     "ogg": (44100, 48000),
+    "aac": (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100,
+            48000, 64000, 88200, 96000),
 }
 FORMAT_BITRATES_KBPS: dict[str, tuple[int, ...]] = {
-    "opus": (64, 96, 128, 160, 192, 256),
-    "ogg": (64, 96, 128, 160, 192),
+    "mp3": (32, 64, 96, 128, 192, 256, 320),
+    "opus": (32, 64, 96, 128, 192, 256),
+    "ogg": (64, 96, 128, 192),
 }
+FORMAT_BITRATE_BOUNDS: dict[str, tuple[int, int]] = {
+    "mp3": (32, 320), "opus": (16, 256), "ogg": (64, 192), "aac": (32, 512),
+}
+
+
+def audio_bitrate_bounds(format_key: str) -> tuple[int, int]:
+    """Give the usable numeric bitrate interval for the selected format."""
+    return FORMAT_BITRATE_BOUNDS[format_key]
+
+
+def audio_rate_error(format_key: str, sample_rate: int | None,
+                     bitrate_kbps: int | None) -> str | None:
+    """Return the first unsupported sample/bitrate combination, if any.
+
+    The numeric range is broader than the visible presets; fixed-rate codecs
+    still require supported clock rates. Vorbis and Opus use conservative
+    bitrate limits that also work for mono input.
+    """
+    if format_key not in AUDIO_FORMATS:
+        return "不支持的音频输出格式"
+    if sample_rate is not None:
+        if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or not (
+            MIN_SAMPLE_RATE <= sample_rate <= MAX_SAMPLE_RATE
+        ):
+            return "采样频率必须是 8–96 kHz 范围内的数字"
+        allowed = FORMAT_SAMPLE_RATES.get(format_key)
+        if allowed is not None and sample_rate not in allowed:
+            return f"{AUDIO_FORMATS[format_key].label} 不支持 {sample_rate / 1000:g} kHz 采样频率"
+    if not AUDIO_FORMATS[format_key].lossy:
+        return "无损格式不能设置目标码率" if bitrate_kbps is not None else None
+    bounds = audio_bitrate_bounds(format_key)
+    if isinstance(bitrate_kbps, bool) or not isinstance(bitrate_kbps, int) or not (
+        bounds[0] <= bitrate_kbps <= bounds[1]
+    ):
+        return f"{AUDIO_FORMATS[format_key].label} 码率应为 {bounds[0]}–{bounds[1]} kbps"
+    return None
 
 
 @dataclass(frozen=True)
@@ -82,17 +125,9 @@ class AudioOptions:
         if self.format_key not in AUDIO_FORMATS:
             raise ValueError("不支持的音频输出格式")
         fmt = AUDIO_FORMATS[self.format_key]
-        if self.sample_rate is not None and self.sample_rate not in SAMPLE_RATES:
-            raise ValueError("采样频率不在支持范围内")
-        allowed_samples = FORMAT_SAMPLE_RATES.get(self.format_key, SAMPLE_RATES)
-        if self.sample_rate is not None and self.sample_rate not in allowed_samples:
-            raise ValueError("所选格式不支持该采样频率")
-        if fmt.lossy and self.bitrate_kbps not in FORMAT_BITRATES_KBPS.get(
-            self.format_key, LOSSY_BITRATES_KBPS
-        ):
-            raise ValueError("请选择有效的音频码率")
-        if not fmt.lossy and self.bitrate_kbps is not None:
-            raise ValueError("无损格式不能设置目标码率")
+        error = audio_rate_error(self.format_key, self.sample_rate, self.bitrate_kbps)
+        if error:
+            raise ValueError(error)
         if not str(self.output_dir):
             raise ValueError("输出目录不能为空")
         return fmt
@@ -172,30 +207,72 @@ def collect_audio(path: Path, recursive: bool, output_dir: Path) -> Iterator[Pat
             break
 
 
-def _publish_audio(temporary: Path, target: Path) -> None:
-    """Publish without replacing a file; copy when the filesystem forbids links."""
-    try:
-        os.link(temporary, target)
-        return
-    except OSError as error:
-        if error.errno not in {errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS, errno.EXDEV}:
-            raise
-    identity: os.stat_result | None = None
-    complete = False
-    try:
-        with target.open("xb") as destination:
-            identity = os.fstat(destination.fileno())
-            with temporary.open("rb") as source:
-                shutil.copyfileobj(source, destination, length=1024 * 1024)
-        complete = True
-    finally:
-        if not complete and identity is not None:
+def _source_identity(info: os.stat_result) -> tuple[int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def archive_audio_output(source: Path, output: Path,
+                         source_before: os.stat_result) -> tuple[str, Path | None, str]:
+    """Keep only the smaller validated audio; never publish under the wrong suffix.
+
+    A changed source aborts archiving and leaves the encoded output available.
+    A different container is installed under an unused, correctly suffixed name
+    before the original is removed. Errors propagate with the output retained.
+    """
+    if source == output:
+        raise ValueError("源文件与输出文件路径相同，拒绝归档")
+    if _source_identity(source.stat()) != _source_identity(source_before):
+        raise RuntimeError("源文件在转码过程中发生变化，转码结果已保留，未归档")
+    output_size = output.stat().st_size
+    source_size = source_before.st_size
+    if output_size >= source_size:
+        output.unlink()
+        return "已跳过", None, "转码结果未小于源文件，已删除转码结果并保留源文件"
+
+    if source.suffix.lower() == output.suffix.lower():
+        descriptor, stage_name = tempfile.mkstemp(
+            prefix=f".{source.stem[:40]}-archive-", suffix=source.suffix,
+            dir=source.parent,
+        )
+        os.close(descriptor)
+        staged = Path(stage_name)
+        try:
+            shutil.copyfile(output, staged)
+            if _source_identity(source.stat()) != _source_identity(source_before):
+                raise RuntimeError("源文件在归档时发生变化，未覆盖源文件")
+            staged.replace(source)
+        finally:
+            staged.unlink(missing_ok=True)
+        target = source
+    else:
+        # Reserve the destination without replacing an unrelated file.
+        for index in range(10001):
+            suffix = "" if index == 0 else f"_transcoded{index if index > 1 else ''}"
+            target = source.with_name(f"{source.stem}{suffix}{output.suffix}")
             try:
-                current = target.stat()
-                if (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino):
-                    target.unlink()
+                _publish_audio(output, target)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise FileExistsError("源目录中同名文件过多，无法归档")
+        try:
+            if _source_identity(source.stat()) != _source_identity(source_before):
+                raise RuntimeError("源文件在归档时发生变化，未删除源文件")
+            source.unlink()
+        except (OSError, RuntimeError):
+            try:
+                target.unlink()
             except OSError:
-                LOG.warning("Cannot remove incomplete audio output %s", target, exc_info=True)
+                LOG.warning("Cannot remove failed audio archive %s", target, exc_info=True)
+            raise
+
+    try:
+        output.unlink()
+    except OSError as error:
+        LOG.warning("Cannot remove redundant audio output %s: %s", output, error)
+        return "已归档", target, f"较小结果已归档到 {target}；多余的输出文件删除失败：{error}"
+    return "已归档", target, f"转码结果更小，已由 {target.name} 替换源音频"
 
 
 AudioProgress = Callable[[float | None, float, float, float], None]
@@ -235,8 +312,7 @@ def transcode_audio(source: Path, options: AudioOptions, info: AudioInfo,
         if options.sample_rate is not None:
             command += ["-ar", str(options.sample_rate)]
         elif options.format_key == "ogg" and info.sample_rate not in FORMAT_SAMPLE_RATES["ogg"]:
-            # libvorbis cannot always open low-rate streams at the requested
-            # bitrate; auto mode adapts the source before encoding.
+            # Vorbis auto mode adapts unsupported source rates to a stable output rate.
             command += ["-ar", "48000"]
         if fmt.lossy:
             command += ["-b:a", f"{options.bitrate_kbps}k"]

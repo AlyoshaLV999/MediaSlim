@@ -9,15 +9,17 @@ from uuid import uuid4
 
 from PySide6.QtCore import QThread, Signal, Qt
 from PySide6.QtWidgets import (
-    QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QGroupBox,
-    QHBoxLayout, QHeaderView, QLabel, QPushButton, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QButtonGroup, QCheckBox, QDoubleSpinBox, QFileDialog,
+    QFrame, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QPushButton,
+    QScrollArea, QSizePolicy, QSpinBox, QTableWidget, QTableWidgetItem,
+    QVBoxLayout, QWidget,
 )
 
 from .audio_core import (
     AUDIO_EXTENSIONS, AUDIO_FORMATS, FORMAT_BITRATES_KBPS, FORMAT_SAMPLE_RATES,
     LOSSY_BITRATES_KBPS, SAMPLE_RATES,
-    AudioInfo, AudioOptions, collect_audio, probe_audio, transcode_audio,
+    AudioInfo, AudioOptions, audio_bitrate_bounds, audio_rate_error,
+    archive_audio_output, collect_audio, probe_audio, transcode_audio,
 )
 from .core import TranscodeStuck, UserCancelled
 from .media_info import format_media_size
@@ -29,6 +31,62 @@ from .video_cell import VideoCellDelegate
 LOG = logging.getLogger(__name__)
 
 
+def _value_style(value: int, low: int, middle: int, high: int,
+                 *, input_field: bool = False, invalid: bool = False) -> str:
+    """Map a numeric option to an AA-contrast low/typical/high color scale."""
+    anchors = ((231, 246, 233), (46, 125, 50), (179, 38, 30))
+    start, end, left, right = (
+        (*anchors[:2], low, middle) if value <= middle
+        else (*anchors[1:], middle, high)
+    )
+    fraction = max(0.0, min(1.0, (value - left) / (right - left)))
+    rgb = tuple(round(a + (b - a) * fraction) for a, b in zip(start, end))
+    background = "#{:02x}{:02x}{:02x}".format(*rgb)
+    luminance = sum(weight * (part / 255 / 12.92 if part / 255 <= 0.04045
+                              else ((part / 255 + 0.055) / 1.055) ** 2.4)
+                    for weight, part in zip((0.2126, 0.7152, 0.0722), rgb))
+    foreground = "#ffffff" if (1.05 / (luminance + 0.05)) >= 4.5 else "#000000"
+    if input_field:
+        border = "2px solid #b3261e" if invalid else "1px solid #526477"
+        return (
+            f"QSpinBox, QDoubleSpinBox {{ background: {background}; color: {foreground}; "
+            f"border: {border}; border-radius: 4px; }}"
+            "QSpinBox:disabled, QDoubleSpinBox:disabled { background: #e6e9ed; "
+            "color: #526070; border: 1px solid #a2aab3; }"
+            "QSpinBox:focus, QDoubleSpinBox:focus { border: 2px solid #20549a; }"
+        )
+    return (
+        f"QPushButton {{ background: {background}; color: {foreground}; "
+        "border: 1px solid #526477; padding: 2px 5px; min-height: 28px; }}"
+        "QPushButton:checked { border: 3px solid #17212d; font-weight: 700; }"
+        "QPushButton:hover { border: 2px solid #17212d; }"
+        "QPushButton:pressed { background: #20549a; color: #ffffff; }"
+        "QPushButton:focus { border: 2px solid #20549a; }"
+        "QPushButton:disabled { background: #e6e9ed; color: #526070; "
+        "border: 1px solid #a2aab3; }"
+    )
+
+
+def _scrolling_choices(buttons: list[QPushButton]) -> QScrollArea:
+    """Keep preset choices in one horizontal row on narrow windows."""
+    content = QWidget()
+    row = QHBoxLayout(content)
+    row.setContentsMargins(0, 0, 0, 0)
+    row.setSpacing(4)
+    for button in buttons:
+        row.addWidget(button)
+    content.resize(content.sizeHint())
+    scroll = QScrollArea()
+    scroll.setFrameShape(QFrame.Shape.NoFrame)
+    scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+    scroll.setWidgetResizable(False)
+    scroll.setFixedHeight(54)
+    scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+    scroll.setWidget(content)
+    return scroll
+
+
 @dataclass
 class AudioTask:
     """A source file and its immutable encoding settings plus mutable queue state."""
@@ -37,6 +95,7 @@ class AudioTask:
     source: Path
     options: AudioOptions
     media: AudioInfo
+    auto_archive: bool = False
     status: str = "待开始"
     ready: bool = False
     progress: int = 0
@@ -93,6 +152,7 @@ class AudioWorker(QThread):
 
     def run(self) -> None:
         task = self.task
+        output: Path | None = None
 
         def progress(value: float | None, media_seconds: float, elapsed: float,
                      output_bitrate: float) -> None:
@@ -106,14 +166,24 @@ class AudioWorker(QThread):
             )
 
         try:
+            source_stat = task.source.stat()
             output = transcode_audio(task.source, task.options, task.media, progress, self.control)
-            self.result_ready.emit(task.identifier, "已完成", output, "音频转码完成")
+            if self.control.cancel_requested.is_set():
+                status, message = "已停止", "转码已完成，但停止操作取消了归档；输出文件已保留"
+            elif task.auto_archive:
+                self.state_changed.emit(task.identifier, "archiving")
+                status, output, message = archive_audio_output(
+                    task.source, output, source_stat,
+                )
+            else:
+                status, message = "已完成", "音频转码完成"
+            self.result_ready.emit(task.identifier, status, output, message)
             LOG.info("Audio converted %s -> %s", task.source, output)
         except UserCancelled:
             self.result_ready.emit(task.identifier, "已停止", None, "任务已停止，临时输出已清理")
         except (OSError, ValueError, RuntimeError, TranscodeStuck) as error:
             LOG.exception("Audio conversion failed: %s", task.source)
-            self.result_ready.emit(task.identifier, "失败", None, str(error))
+            self.result_ready.emit(task.identifier, "失败", output, str(error))
 
 
 def audio_badges(info: AudioInfo) -> list[tuple[str, str]]:
@@ -164,19 +234,25 @@ class AudioPanel(QWidget):
         self.add_files = QPushButton("＋ 添加音频")
         self.add_folder = QPushButton("＋ 添加目录")
         self.recursive = QCheckBox("包括子目录")
+        self.auto_archive = QPushButton("自动归档")
+        self.auto_archive.setCheckable(True)
+        self.auto_archive.setToolTip(
+            "加入队列时保存此选项；输出更小则替换源音频，"
+            "否则删除转码结果并保留源音频。"
+        )
         source_row.addWidget(self.add_files)
         source_row.addWidget(self.add_folder)
         source_row.addWidget(self.recursive)
+        source_row.addWidget(self.auto_archive)
         source_row.addStretch()
         layout.addLayout(source_row)
         self.add_files.clicked.connect(self._choose_files)
         self.add_folder.clicked.connect(self._choose_folder)
+        self.auto_archive.toggled.connect(lambda _checked: self.settings_changed.emit())
 
         settings = QGroupBox("音频输出参数 · 加入队列时生效")
         settings_layout = QVBoxLayout(settings)
         settings_layout.setSpacing(6)
-        options_row = QHBoxLayout()
-        options_row.setSpacing(8)
         settings_layout.addWidget(QLabel("格式"))
         format_row = QHBoxLayout()
         format_row.setSpacing(6)
@@ -192,29 +268,79 @@ class AudioPanel(QWidget):
         self.format_buttons["mp3"].setChecked(True)
         format_row.addStretch()
         settings_layout.addLayout(format_row)
-        options_row.addWidget(QLabel("采样频率"))
-        self.sample_rate = QComboBox()
-        self.sample_rate.addItem("自动 · 优先原采样", None)
+        sample_row = QHBoxLayout()
+        sample_row.setSpacing(6)
+        sample_label = QLabel("采样频率\n低→常用→高")
+        sample_label.setToolTip("色阶从低到高表示数值大小，不表示音质好坏；自动优先原采样")
+        sample_row.addWidget(sample_label)
+        self.sample_group = QButtonGroup(self)
+        self.sample_auto = QPushButton("自动")
+        self.sample_auto.setCheckable(True)
+        self.sample_auto.setChecked(True)
+        self.sample_auto.setToolTip("尽量保留源采样频率；编码器不支持时自动适配")
+        self.sample_group.addButton(self.sample_auto)
+        sample_row.addWidget(self.sample_auto)
+        self.sample_buttons: dict[int, QPushButton] = {}
         for rate in SAMPLE_RATES:
-            self.sample_rate.addItem(f"{rate / 1000:g} kHz", rate)
-        self.sample_rate.setFixedWidth(150)
-        options_row.addWidget(self.sample_rate)
-        options_row.addWidget(QLabel("码率"))
-        self.bitrate = QComboBox()
+            button = QPushButton(f"{rate / 1000:g}k")
+            button.setCheckable(True)
+            button.setToolTip(f"采样频率 {rate / 1000:g} kHz；色阶仅表示数值大小")
+            button.setStyleSheet(_value_style(rate, 8000, 44100, 96000))
+            self.sample_group.addButton(button)
+            self.sample_buttons[rate] = button
+        sample_row.addWidget(_scrolling_choices(list(self.sample_buttons.values())), 1)
+        self.sample_custom_button = QPushButton("自定义")
+        self.sample_custom_button.setCheckable(True)
+        self.sample_group.addButton(self.sample_custom_button)
+        sample_row.addWidget(self.sample_custom_button)
+        self.sample_custom = QDoubleSpinBox()
+        self.sample_custom.setRange(8, 96)
+        self.sample_custom.setDecimals(3)
+        self.sample_custom.setSingleStep(0.1)
+        self.sample_custom.setValue(44.1)
+        self.sample_custom.setSuffix(" kHz")
+        self.sample_custom.setKeyboardTracking(False)
+        self.sample_custom.setFixedWidth(110)
+        self.sample_custom.setToolTip("自定义采样频率 8–96 kHz；仍需符合所选编码器的支持范围")
+        sample_row.addWidget(self.sample_custom)
+        settings_layout.addLayout(sample_row)
+
+        bitrate_row = QHBoxLayout()
+        bitrate_row.setSpacing(6)
+        bitrate_label = QLabel("码率\n低→常用→高")
+        bitrate_label.setToolTip("色阶从低到高表示目标码率大小；更高通常更大，不保证音质改善")
+        bitrate_row.addWidget(bitrate_label)
+        self.bitrate_group = QButtonGroup(self)
+        self.bitrate_buttons: dict[int, QPushButton] = {}
         for rate in LOSSY_BITRATES_KBPS:
-            self.bitrate.addItem(f"{rate} kbps", rate)
-        self.bitrate.setCurrentIndex(self.bitrate.findData(192))
-        self.bitrate.setFixedWidth(115)
-        options_row.addWidget(self.bitrate)
-        options_row.addStretch()
-        settings_layout.addLayout(options_row)
-        directory_hint = QLabel("音频和视频共用“输出”页的目录；加入队列时保存当时的路径。")
-        directory_hint.setWordWrap(True)
-        settings_layout.addWidget(directory_hint)
+            button = QPushButton(str(rate))
+            button.setCheckable(True)
+            button.setToolTip(f"目标码率 {rate} kbps；较高码率通常产生较大文件")
+            button.setStyleSheet(_value_style(rate, 16, 192, 512))
+            self.bitrate_group.addButton(button)
+            self.bitrate_buttons[rate] = button
+        self.bitrate_buttons[192].setChecked(True)
+        bitrate_row.addWidget(_scrolling_choices(list(self.bitrate_buttons.values())), 1)
+        self.bitrate_custom_button = QPushButton("自定义")
+        self.bitrate_custom_button.setCheckable(True)
+        self.bitrate_group.addButton(self.bitrate_custom_button)
+        bitrate_row.addWidget(self.bitrate_custom_button)
+        self.bitrate_custom = QSpinBox()
+        self.bitrate_custom.setRange(16, 512)
+        self.bitrate_custom.setValue(192)
+        self.bitrate_custom.setSuffix(" kbps")
+        self.bitrate_custom.setKeyboardTracking(False)
+        self.bitrate_custom.setFixedWidth(96)
+        self.bitrate_custom.setToolTip("自定义目标码率；有效范围依输出格式与采样频率而变")
+        bitrate_row.addWidget(self.bitrate_custom)
+        settings_layout.addLayout(bitrate_row)
         self.format_group.buttonClicked.connect(self._format_changed)
         self.format_group.buttonClicked.connect(lambda _button: self.settings_changed.emit())
-        self.sample_rate.currentIndexChanged.connect(lambda _index: self.settings_changed.emit())
-        self.bitrate.currentIndexChanged.connect(lambda _index: self.settings_changed.emit())
+        self.sample_group.buttonClicked.connect(self._format_changed)
+        self.sample_group.buttonClicked.connect(lambda _button: self.settings_changed.emit())
+        self.bitrate_group.buttonClicked.connect(lambda _button: self.settings_changed.emit())
+        self.sample_custom.valueChanged.connect(self._custom_sample_changed)
+        self.bitrate_custom.valueChanged.connect(self._custom_bitrate_changed)
         layout.addWidget(settings)
 
         self.table = QTableWidget(0, 5)
@@ -257,22 +383,34 @@ class AudioPanel(QWidget):
     def restore_settings(self, values: dict[str, object]) -> None:
         """Restore optional audio preferences without altering old video settings."""
         key = values.get("audio_format")
+        self.auto_archive.setChecked(values.get("audio_archive_behavior") == "replace_smaller"
+                                     and values.get("audio_auto_archive") is True)
         if isinstance(key, str) and key in self.format_buttons:
             self.format_buttons[key].setChecked(True)
-        index = self.sample_rate.findData(values.get("audio_sample_rate"))
-        if index >= 0:
-            self.sample_rate.setCurrentIndex(index)
-        index = self.bitrate.findData(values.get("audio_bitrate_kbps"))
-        if index >= 0:
-            self.bitrate.setCurrentIndex(index)
+        sample = values.get("audio_sample_rate")
+        if isinstance(sample, int) and not isinstance(sample, bool):
+            if sample in self.sample_buttons:
+                self.sample_buttons[sample].setChecked(True)
+            elif 8000 <= sample <= 96000:
+                self.sample_custom.setValue(sample / 1000)
+                self.sample_custom_button.setChecked(True)
+        bitrate = values.get("audio_bitrate_kbps")
+        if isinstance(bitrate, int) and not isinstance(bitrate, bool):
+            if bitrate in self.bitrate_buttons:
+                self.bitrate_buttons[bitrate].setChecked(True)
+            elif 16 <= bitrate <= 512:
+                self.bitrate_custom.setValue(bitrate)
+                self.bitrate_custom_button.setChecked(True)
         self._format_changed()
 
     def settings(self) -> dict[str, object]:
         """Return only preferences; queue entries already own their snapshots."""
         return {
+            "audio_auto_archive": self.auto_archive.isChecked(),
+            "audio_archive_behavior": "replace_smaller",
             "audio_format": self._format_key(),
-            "audio_sample_rate": self.sample_rate.currentData(),
-            "audio_bitrate_kbps": self.bitrate.currentData(),
+            "audio_sample_rate": self._selected_sample_rate(),
+            "audio_bitrate_kbps": self._selected_bitrate(),
         }
 
     def _format_key(self) -> str:
@@ -280,29 +418,94 @@ class AudioPanel(QWidget):
         button = self.format_group.checkedButton()
         return str(button.property("format_key")) if button else "mp3"
 
+    def _selected_sample_rate(self) -> int | None:
+        button = self.sample_group.checkedButton()
+        if button is self.sample_custom_button:
+            return round(self.sample_custom.value() * 1000)
+        return next((rate for rate, choice in self.sample_buttons.items()
+                     if choice is button), None)
+
+    def _selected_bitrate(self) -> int | None:
+        if not AUDIO_FORMATS[self._format_key()].lossy:
+            return None
+        button = self.bitrate_group.checkedButton()
+        if button is self.bitrate_custom_button:
+            return self.bitrate_custom.value()
+        return next((rate for rate, choice in self.bitrate_buttons.items()
+                     if choice is button), 192)
+
+    def _custom_sample_changed(self, _value: float) -> None:
+        self.sample_custom_button.setChecked(True)
+        self._format_changed()
+        self.settings_changed.emit()
+
+    def _custom_bitrate_changed(self, _value: int) -> None:
+        if AUDIO_FORMATS[self._format_key()].lossy:
+            self.bitrate_custom_button.setChecked(True)
+            self._format_changed()
+            self.settings_changed.emit()
+
     def _format_changed(self, *_args: object) -> None:
         key = self._format_key()
         lossy = AUDIO_FORMATS[key].lossy
-        self.bitrate.setEnabled(lossy)
-        self.bitrate.setToolTip("无损格式不使用目标码率" if not lossy else "有损编码的目标平均码率")
-        allowed_samples = FORMAT_SAMPLE_RATES.get(key, SAMPLE_RATES)
+        allowed_samples = FORMAT_SAMPLE_RATES.get(key)
         allowed_bitrates = FORMAT_BITRATES_KBPS.get(key, LOSSY_BITRATES_KBPS)
-        for index in range(self.sample_rate.count()):
-            rate = self.sample_rate.itemData(index)
-            self.sample_rate.model().item(index).setEnabled(rate is None or rate in allowed_samples)
-        for index in range(self.bitrate.count()):
-            rate = self.bitrate.itemData(index)
-            self.bitrate.model().item(index).setEnabled(not lossy or rate in allowed_bitrates)
-        if self.sample_rate.currentData() not in (None, *allowed_samples):
-            self.sample_rate.setCurrentIndex(0)
-        if lossy and self.bitrate.currentData() not in allowed_bitrates:
-            self.bitrate.setCurrentIndex(self.bitrate.findData(192))
+        for rate, button in self.sample_buttons.items():
+            button.setEnabled(allowed_samples is None or rate in allowed_samples)
+        self.sample_custom_button.setEnabled(key != "opus")
+        selected_sample = self.sample_group.checkedButton()
+        if (selected_sample is self.sample_custom_button and key == "opus") or (
+            selected_sample in self.sample_buttons.values() and not selected_sample.isEnabled()
+        ):
+            self.sample_auto.setChecked(True)
+        self.sample_custom.setEnabled(self.sample_custom_button.isChecked())
+        sample_rate = self._selected_sample_rate()
+        sample_invalid = (sample_rate is not None and
+                          (not 8000 <= sample_rate <= 96000 or
+                           (allowed_samples is not None and sample_rate not in allowed_samples)))
+        self.sample_custom.setStyleSheet(
+            _value_style(sample_rate or 44100, 8000, 44100, 96000,
+                         input_field=True, invalid=sample_invalid)
+        )
+        if sample_invalid:
+            self.sample_custom.setToolTip(
+                f"{AUDIO_FORMATS[key].label} 不支持 {sample_rate / 1000:g} kHz；请选择有效采样频率"
+            )
+        else:
+            self.sample_custom.setToolTip("自定义采样频率；色阶只表示数值，不能恢复源文件的高频细节")
+
+        self.bitrate_custom_button.setEnabled(lossy)
+        if lossy:
+            lower, upper = audio_bitrate_bounds(key)
+            self.bitrate_custom.blockSignals(True)
+            try:
+                self.bitrate_custom.setRange(lower, upper)
+            finally:
+                self.bitrate_custom.blockSignals(False)
+        for rate, button in self.bitrate_buttons.items():
+            button.setEnabled(lossy and rate in allowed_bitrates and
+                              audio_rate_error(key, sample_rate if not sample_invalid else None, rate) is None)
+        if lossy:
+            selected_bitrate = self.bitrate_group.checkedButton()
+            if selected_bitrate in self.bitrate_buttons.values() and not selected_bitrate.isEnabled():
+                valid = [rate for rate, button in self.bitrate_buttons.items() if button.isEnabled()]
+                fallback = max((rate for rate in valid if rate <= self._selected_bitrate()),
+                               default=valid[0])
+                self.bitrate_buttons[fallback].setChecked(True)
+        self.bitrate_custom.setEnabled(lossy and self.bitrate_custom_button.isChecked())
+        self.bitrate_custom.setStyleSheet(
+            _value_style(self.bitrate_custom.value(), 16, 192, 512, input_field=True)
+        )
+        self.bitrate_custom.setToolTip(
+            "无损格式不使用目标码率" if not lossy else
+            f"可用范围 {audio_bitrate_bounds(key)[0]}–"
+            f"{audio_bitrate_bounds(key)[1]} kbps；较高通常更大"
+        )
 
     def _options(self) -> AudioOptions:
         key = self._format_key()
         options = AudioOptions(
-            key, self.sample_rate.currentData(),
-            self.bitrate.currentData() if AUDIO_FORMATS[key].lossy else None,
+            key, self._selected_sample_rate(), self._selected_bitrate(),
             self.output_directory(),
         )
         options.validate()
@@ -333,7 +536,10 @@ class AudioPanel(QWidget):
         self.import_error = ""
         worker = AudioImportThread(paths, self.recursive.isChecked(), options)
         self.importer = worker
-        worker.item_found.connect(lambda path, info: self._add_task(path, info, options))
+        auto_archive = self.auto_archive.isChecked()
+        worker.item_found.connect(
+            lambda path, info: self._add_task(path, info, options, auto_archive)
+        )
         worker.error.connect(self._import_error)
         worker.finished.connect(lambda: self._import_finished(worker))
         worker.start()
@@ -351,10 +557,11 @@ class AudioPanel(QWidget):
         self.import_error = message
         self.status_message.emit(message)
 
-    def _add_task(self, path: Path, info: AudioInfo, options: AudioOptions) -> None:
+    def _add_task(self, path: Path, info: AudioInfo, options: AudioOptions,
+                  auto_archive: bool) -> None:
         if path in self.task_ids:
             return
-        task = AudioTask(uuid4().hex, path, options, info)
+        task = AudioTask(uuid4().hex, path, options, info, auto_archive)
         self.task_ids.add(path)
         self.tasks.append(task)
         self.sources_changed.emit()
@@ -388,7 +595,7 @@ class AudioPanel(QWidget):
         item.setToolTip(task.message or task.status)
         outcome = self.table.cellWidget(row, 3)
         assert isinstance(outcome, QueueOutcomeWidget)
-        if task.status in {"已完成", "失败", "已停止", "输出已删除"}:
+        if task.status in {"已完成", "已归档", "已跳过", "失败", "已停止", "输出已删除"}:
             outcome.show_result(task.output, task.message)
         else:
             outcome.show_progress(task)
@@ -403,7 +610,9 @@ class AudioPanel(QWidget):
         pauseable = {"待开始", "正在排队", "运行中"}
         self.start_one.setEnabled(any(task.status in resumable for task in selected))
         self.pause_one.setEnabled(any(task.status in pauseable for task in selected))
-        self.stop_one.setEnabled(any(task.status not in {"已完成", "失败", "已停止", "输出已删除"} for task in selected))
+        self.stop_one.setEnabled(any(task.status not in {"已完成", "已归档", "已跳过", "失败",
+                                                         "已停止", "输出已删除", "归档中"}
+                                     for task in selected))
         self.start_all.setEnabled(any(task.status in resumable for task in self.tasks))
         self.pause_all.setEnabled(any(task.status in pauseable for task in self.tasks))
         self.remove_all.setEnabled(any(not (self.active and self.active.task is task)
@@ -466,7 +675,7 @@ class AudioPanel(QWidget):
             if self.active and self.active.task is task:
                 self.active.control.cancel()
                 task.status = "正在停止"
-            elif task.status not in {"已完成", "失败", "已停止", "输出已删除"}:
+            elif task.status not in {"已完成", "已归档", "已跳过", "失败", "已停止", "输出已删除"}:
                 task.ready = False
                 task.status = "已停止"
                 task.message = "任务已停止"
@@ -506,7 +715,8 @@ class AudioPanel(QWidget):
     def _state(self, identifier: str, state: str) -> None:
         task = next((item for item in self.tasks if item.identifier == identifier), None)
         if task and task.status != "正在停止":
-            task.status = {"paused": "已暂停", "running": "运行中"}.get(state, task.status)
+            task.status = {"paused": "已暂停", "running": "运行中",
+                           "archiving": "归档中"}.get(state, task.status)
             self._update_row(task)
 
     def _result(self, identifier: str, status: str, output: Path | None, message: str) -> None:
@@ -516,7 +726,7 @@ class AudioPanel(QWidget):
         task.status = status
         task.output = output
         task.message = message
-        if status == "已完成":
+        if status in {"已完成", "已归档", "已跳过"}:
             task.progress = 100
         self._update_row(task)
         self.output_changed.emit()

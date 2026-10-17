@@ -179,6 +179,7 @@ class TaskThread(QThread):
                 result = archive_transcoded_videos([dict(task.result)], task.preserve_source)[0]
             else:
                 ensure_tools(task.codec, task.encoder)
+                source_stat = task.source.stat()
                 task.output_dir.mkdir(parents=True, exist_ok=True)
                 result = transcode_video(
                     task.source, task.codec, task.crf, task.preset, task.fps,
@@ -194,6 +195,10 @@ class TaskThread(QThread):
                             task.media.duration_seconds > media_seconds else -1.0,
                         output_bitrate,
                     ), control=self.control, encoder=task.encoder,
+                )
+                result["source_identity"] = (
+                    source_stat.st_dev, source_stat.st_ino,
+                    source_stat.st_size, source_stat.st_mtime_ns,
                 )
                 if (task.auto_archive and result["status"] in {"success", "low_saving"}
                         and not self.control.cancel_requested.is_set()):
@@ -256,10 +261,13 @@ class MainWindow(QMainWindow):
         except (TypeError, ValueError, OverflowError):
             LOG.warning("Invalid stored FPS; using profile default")
         self._set_bitrate(str(settings.get("max_bitrate") or ""))
-        self.auto_archive.setChecked(bool(settings.get("auto_archive", False)))
-        self.preserve_source.setChecked(bool(settings.get("preserve_source", True)))
+        self.auto_archive.setChecked(
+            settings.get("archive_behavior") == "replace_smaller"
+            and settings.get("auto_archive") is True
+        )
         self.skip_matching.setChecked(bool(settings.get("skip_matching_codec", False)))
         self.audio_panel.restore_settings(settings)
+        self.auto_archive.toggled.connect(self._save_settings)
         self.audio_panel.settings_changed.connect(self._save_settings)
         self._refresh_actions()
         self._refresh_advice()
@@ -380,10 +388,17 @@ class MainWindow(QMainWindow):
         self.skip_matching.setToolTip(
             "启用后自动跳过源视频与目标编码相同的任务；关闭后正常转码。"
         )
+        self.auto_archive = QPushButton("自动归档")
+        self.auto_archive.setCheckable(True)
+        self.auto_archive.setToolTip(
+            "加入队列时保存此选项；转码后若文件更小则替换源视频，"
+            "否则删除转码结果并保留源视频。"
+        )
         self.add_file.clicked.connect(self._choose_files)
         self.add_folder.clicked.connect(self._choose_folder)
         self.skip_matching.toggled.connect(self._set_skip_matching_codec)
-        for widget in (self.add_file, self.add_folder, self.recursive, self.skip_matching):
+        for widget in (self.add_file, self.add_folder, self.recursive,
+                       self.skip_matching, self.auto_archive):
             source_row.addWidget(widget)
         source_row.addStretch()
         layout.addLayout(source_row)
@@ -550,17 +565,6 @@ class MainWindow(QMainWindow):
         self.tuning_advice_layout.addWidget(advice, 2)
         controls_layout.addLayout(self.tuning_advice_layout)
 
-        archive_row = QHBoxLayout()
-        archive_row.setSpacing(12)
-        archive_row.addWidget(QLabel("文件处理"))
-        self.auto_archive = QCheckBox("自动归档")
-        self.auto_archive.setToolTip("每个任务校验成功后归档；是否覆盖源文件由“保留原文件”决定")
-        self.preserve_source = QCheckBox("保留原文件")
-        self.preserve_source.setToolTip("默认开启；关闭后归档可能替换或删除源视频")
-        archive_row.addWidget(self.auto_archive)
-        archive_row.addWidget(self.preserve_source)
-        archive_row.addStretch()
-        controls_layout.addLayout(archive_row)
         controls_scroll = QScrollArea()
         controls_scroll.setWidgetResizable(True)
         controls_scroll.setMaximumHeight(300)
@@ -874,7 +878,7 @@ class MainWindow(QMainWindow):
         return ConversionSettings(
             codec, encoder, self.crf.value(), preset, self._selected_fps(),
             bitrate, self._output_dir(), self.auto_archive.isChecked(),
-            self.preserve_source.isChecked(),
+            False,
         )
 
     def _add_task(self, name: str, image: bytes, info: VideoInfo) -> None:
@@ -1221,7 +1225,7 @@ class MainWindow(QMainWindow):
                 "fps": self._selected_fps() or 0,
                 "max_bitrate": self._selected_bitrate() or "",
                 "auto_archive": self.auto_archive.isChecked(),
-                "preserve_source": self.preserve_source.isChecked(),
+                "archive_behavior": "replace_smaller",
                 "skip_matching_codec": self.skip_matching_codec,
                 **self.audio_panel.settings(),
             })
