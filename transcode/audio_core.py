@@ -362,12 +362,15 @@ def transcode_audio(source: Path, options: AudioOptions, info: AudioInfo,
 
 def _audio_command(source: Path, options: AudioOptions, info: AudioInfo,
                    output: Path, muxer: str,
-                   start: float | None = None, length: float | None = None) -> list[str]:
+                   start: float | None = None, length: float | None = None,
+                   *, accurate_seek: bool = False) -> list[str]:
     fmt = options.validate()
     command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
-    if start is not None and length is not None:
+    if start is not None and length is not None and not accurate_seek:
         command += ["-ss", f"{start:.6f}"]
     command += ["-i", str(source)]
+    if start is not None and length is not None and accurate_seek:
+        command += ["-ss", f"{start:.6f}"]
     if length is not None:
         command += ["-t", f"{length:.6f}"]
     command += ["-map", "0:a:0", "-vn", "-sn", "-dn",
@@ -385,13 +388,18 @@ def _transcode_audio_resumable(source: Path, options: AudioOptions, info: AudioI
                                progress: AudioProgress | None, control: ProcessControl | None,
                                identifier: str) -> Path:
     """Resume committed chunks and publish only after complete audio verification."""
-    from .resume import checkpoint_directory, run_segmented
+    from .resume import checkpoint_directory, indexed_aac_source, run_segmented
 
     fmt = options.validate()
     source_stat = source.stat()
     identity = [source_stat.st_dev, source_stat.st_ino,
                 source_stat.st_size, source_stat.st_mtime_ns]
-    current_duration = probe_audio(source).duration_seconds
+    encoding_source = source
+    if source.suffix.lower() == ".aac":
+        encoding_source = indexed_aac_source(source, identifier, control)
+    current_duration = probe_audio(encoding_source).duration_seconds
+    if encoding_source != source and not current_duration:
+        raise RuntimeError("无法从 AAC 索引读取准确时长；原检查点已保留")
     duration = current_duration or (
         info.duration_seconds if info.size_bytes == source_stat.st_size else 0
     )
@@ -399,16 +407,31 @@ def _transcode_audio_resumable(source: Path, options: AudioOptions, info: AudioI
     joined = directory / f"joined{fmt.extension}"
     fingerprint = {"format_key": options.format_key, "sample_rate": options.sample_rate,
                    "bitrate_kbps": options.bitrate_kbps, "source_identity": identity}
+    if encoding_source != source:
+        fingerprint["seek_source"] = "indexed_aac"
 
     def segment_command(start: float, length: float, destination: Path) -> list[str]:
-        return _audio_command(source, options, info, destination, "matroska", start, length)
+        return _audio_command(encoding_source, options, info, destination,
+                              "matroska", start, length)
+
+    def valid_segment(path: Path, length: float) -> bool:
+        measured = probe_audio(path).duration_seconds
+        return measured is not None and measured > 0 and abs(measured - length) <= 0.25
+
+    def accurate_segment(start: float, length: float, destination: Path) -> list[str]:
+        return _audio_command(encoding_source, options, info, destination,
+                              "matroska", start, length, accurate_seek=True)
 
     run_segmented("audio", identifier, source, fingerprint, duration,
-                  segment_command, joined, progress, control)
+                  segment_command, joined, progress, control,
+                  verify_segment=valid_segment, fallback_command=accurate_segment)
     verified = probe_audio(joined)
     if (not verified.codec or not verified.size_bytes or verified.size_bytes <= 0
             or not verified.duration_seconds or abs(verified.duration_seconds - duration) > 1):
-        raise RuntimeError("合并音频校验失败；已保留检查点供重试")
+        raise RuntimeError(
+            f"合并音频校验失败（源时长 {duration:.3f} 秒，"
+            f"结果时长 {verified.duration_seconds or 0:.3f} 秒）；已保留检查点供重试"
+        )
     if control and control.cancel_requested.is_set():
         raise UserCancelled("任务已停止，已完成的分段已保留")
     for index in range(10001):

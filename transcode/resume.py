@@ -29,13 +29,22 @@ def checkpoint_directory(kind: str, identifier: str) -> Path:
 
 def discard_checkpoint(kind: str, identifier: str) -> None:
     """Remove private segments only after the corresponding queue entry is removed or saved complete."""
-    shutil.rmtree(checkpoint_directory(kind, identifier), ignore_errors=False)
+    try:
+        shutil.rmtree(checkpoint_directory(kind, identifier))
+    except FileNotFoundError:
+        # Saving the queue is periodic; an already removed checkpoint is normal.
+        pass
 
 
 def checkpoint_progress(kind: str, identifier: str) -> int:
     """Return the last committed percentage for display, without trusting incomplete fragments."""
     try:
         manifest = json.loads((checkpoint_directory(kind, identifier) / "state.json").read_text(encoding="utf-8"))
+        saved_options = manifest.get("options")
+        if (kind == "audio" and str(manifest.get("source", "")).lower().endswith(".aac")
+                and isinstance(saved_options, dict)
+                and saved_options.get("seek_source") != "indexed_aac"):
+            return 0  # Legacy raw-AAC segments must be rebuilt with accurate seeking.
         count = manifest["completed"]
         duration = manifest["duration"]
         if isinstance(count, int) and not isinstance(count, bool) and isinstance(duration, (int, float)) and duration > 0:
@@ -62,6 +71,53 @@ def _identity(source: Path) -> list[int]:
     return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]
 
 
+def indexed_aac_source(source: Path, identifier: str,
+                       control: ProcessControl | None) -> Path:
+    """Stream-copy raw AAC into a seekable private container bound to the source.
+
+    ADTS duration and byte-offset seeking are bitrate estimates for VBR files.
+    Matroska's cue index gives each later segment an accurate input position.
+    """
+    directory = checkpoint_directory("audio", identifier)
+    directory.mkdir(parents=True, exist_ok=True)
+    identity = _identity(source)
+    manifest_path = directory / "state.json"
+    if manifest_path.exists():
+        try:
+            saved = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise ValueError("检查点损坏；请从队列移除该任务后重新添加") from error
+        if (not isinstance(saved, dict) or saved.get("source") != str(source.resolve())
+                or saved.get("identity") != identity):
+            raise ValueError("源文件已变化；请从队列移除该任务后重新添加")
+    indexed = directory / "source-index.mka"
+    stamp = directory / "source-index.json"
+    if indexed.is_file() and indexed.stat().st_size and stamp.is_file():
+        try:
+            record = json.loads(stamp.read_text(encoding="utf-8"))
+            if record == {"source": str(source.resolve()), "identity": identity}:
+                return indexed
+        except (OSError, ValueError):
+            pass
+    partial = directory / "source-index.partial.mka"
+    partial.unlink(missing_ok=True)
+    try:
+        command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                   "-i", str(source), "-map", "0:a:0", "-c:a", "copy",
+                   "-f", "matroska", str(partial)]
+        result = run_ffmpeg_with_progress(command, None, lambda *_: None, control)
+        if result.returncode or not partial.is_file() or not partial.stat().st_size:
+            raise RuntimeError(f"无法为 AAC 建立准确索引：{result.stderr[-600:]}")
+        if _identity(source) != identity:
+            raise RuntimeError("建立索引时源文件发生变化；已保留原检查点")
+        partial.replace(indexed)
+        _atomic_json(stamp, {"source": str(source.resolve()), "identity": identity})
+        LOG.info("Created seek index for AAC task %s", identifier)
+        return indexed
+    finally:
+        partial.unlink(missing_ok=True)
+
+
 def _manifest(kind: str, identifier: str, source: Path, options: dict,
               duration: float) -> tuple[Path, int]:
     if not math.isfinite(duration) or duration <= 0:
@@ -76,8 +132,26 @@ def _manifest(kind: str, identifier: str, source: Path, options: dict,
             saved = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as error:
             raise ValueError("检查点损坏；请从队列移除该任务后重新添加") from error
-        if not isinstance(saved, dict) or any(saved.get(key) != value for key, value in expected.items()):
-            raise ValueError("源文件或转换参数已变化；请从队列移除该任务后重新添加")
+        if not isinstance(saved, dict):
+            raise ValueError("检查点格式无效；请从队列移除该任务后重新添加")
+        if any(saved.get(key) != value for key, value in expected.items()):
+            old_options = saved.get("options")
+            new_options = dict(options)
+            new_options.pop("seek_source", None)
+            can_rebuild_aac = (
+                kind == "audio" and options.get("seek_source") == "indexed_aac"
+                and isinstance(old_options, dict)
+                and "seek_source" not in old_options and old_options == new_options
+                and saved.get("version") == 1 and saved.get("source") == expected["source"]
+                and saved.get("identity") == expected["identity"]
+            )
+            if not can_rebuild_aac:
+                raise ValueError("源文件或转换参数已变化；请从队列移除该任务后重新添加")
+            # Old ADTS chunks can contain wrong spans even when they look valid.
+            # Leave the old files in place until newly encoded chunks replace them.
+            LOG.warning("Rebuilding legacy raw-AAC checkpoint for task %s", identifier)
+            _atomic_json(path, {**expected, "completed": 0})
+            saved = {**expected, "completed": 0}
         completed = saved.get("completed")
         if (not isinstance(completed, int) or isinstance(completed, bool)
                 or not 0 <= completed <= math.ceil(duration / SEGMENT_SECONDS)):
@@ -133,7 +207,7 @@ def run_segmented(
                 raise RuntimeError(f"FFmpeg 分段转换失败：{result.stderr[-1000:]}")
             if (partial.is_file() and verify_segment is not None
                     and not verify_segment(partial, length) and fallback_command is not None):
-                LOG.warning("Fast seek omitted a stream in %s segment %s; retrying with accurate seek", kind, index)
+                LOG.warning("Fast seek produced an invalid %s segment %s; retrying with accurate seek", kind, index)
                 partial.unlink()
                 result = run_ffmpeg_with_progress(
                     fallback_command(start, length, partial), length, report, control,
