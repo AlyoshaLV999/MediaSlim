@@ -306,10 +306,12 @@ AudioProgress = Callable[[float | None, float, float, float], None]
 
 def transcode_audio(source: Path, options: AudioOptions, info: AudioInfo,
                     progress: AudioProgress | None = None,
-                    control: ProcessControl | None = None) -> Path:
+                    control: ProcessControl | None = None,
+                    checkpoint_id: str | None = None) -> Path:
     """Encode to a private temporary file, validate it, then publish without overwrite.
 
-    On failure or cancellation, only the temporary file created by this call is removed.
+    On failure or cancellation, only the active temporary file is removed. When
+    checkpoint_id is provided, completed segments survive for a later retry.
     Existing files and the original source are never modified.
     """
     fmt = options.validate()
@@ -321,6 +323,9 @@ def transcode_audio(source: Path, options: AudioOptions, info: AudioInfo,
     if control and control.cancel_requested.is_set():
         raise UserCancelled("任务已停止")
     options.output_dir.mkdir(parents=True, exist_ok=True)
+    if checkpoint_id is not None:
+        return _transcode_audio_resumable(source, options, info, progress,
+                                          control, checkpoint_id)
     # Leave room for the private suffix and numbered output on filesystems with
     # a 255-byte component limit, including names with multibyte characters.
     safe_stem = source.stem.encode("utf-8", errors="surrogateescape")[:160].decode(
@@ -332,17 +337,7 @@ def transcode_audio(source: Path, options: AudioOptions, info: AudioInfo,
     os.close(fd)
     temporary = Path(private_name)
     try:
-        command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-                   "-i", str(source), "-map", "0:a:0", "-vn", "-sn", "-dn",
-                   "-c:a", fmt.encoder]
-        if options.sample_rate is not None:
-            command += ["-ar", str(options.sample_rate)]
-        elif options.format_key == "ogg" and info.sample_rate not in FORMAT_SAMPLE_RATES["ogg"]:
-            # Vorbis auto mode adapts unsupported source rates to a stable output rate.
-            command += ["-ar", "48000"]
-        if fmt.lossy:
-            command += ["-b:a", f"{options.bitrate_kbps}k"]
-        command += ["-progress", "pipe:1", "-f", fmt.muxer, str(temporary)]
+        command = _audio_command(source, options, info, temporary, fmt.muxer)
         result = run_ffmpeg_with_progress(command, info.duration_seconds, progress, control)
         if result.returncode:
             raise RuntimeError(f"音频转码失败：{result.stderr[-600:] or 'FFmpeg 未能完成编码'}")
@@ -363,3 +358,66 @@ def transcode_audio(source: Path, options: AudioOptions, info: AudioInfo,
         raise FileExistsError("输出目录中同名文件过多，无法分配输出路径")
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _audio_command(source: Path, options: AudioOptions, info: AudioInfo,
+                   output: Path, muxer: str,
+                   start: float | None = None, length: float | None = None) -> list[str]:
+    fmt = options.validate()
+    command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
+    if start is not None and length is not None:
+        command += ["-ss", f"{start:.6f}"]
+    command += ["-i", str(source)]
+    if length is not None:
+        command += ["-t", f"{length:.6f}"]
+    command += ["-map", "0:a:0", "-vn", "-sn", "-dn",
+                "-c:a", fmt.encoder]
+    if options.sample_rate is not None:
+        command += ["-ar", str(options.sample_rate)]
+    elif options.format_key == "ogg" and info.sample_rate not in FORMAT_SAMPLE_RATES["ogg"]:
+        command += ["-ar", "48000"]
+    if fmt.lossy:
+        command += ["-b:a", f"{options.bitrate_kbps}k"]
+    return command + ["-progress", "pipe:1", "-f", muxer, str(output)]
+
+
+def _transcode_audio_resumable(source: Path, options: AudioOptions, info: AudioInfo,
+                               progress: AudioProgress | None, control: ProcessControl | None,
+                               identifier: str) -> Path:
+    """Resume committed chunks and publish only after complete audio verification."""
+    from .resume import checkpoint_directory, run_segmented
+
+    fmt = options.validate()
+    source_stat = source.stat()
+    identity = [source_stat.st_dev, source_stat.st_ino,
+                source_stat.st_size, source_stat.st_mtime_ns]
+    current_duration = probe_audio(source).duration_seconds
+    duration = current_duration or (
+        info.duration_seconds if info.size_bytes == source_stat.st_size else 0
+    )
+    directory = checkpoint_directory("audio", identifier)
+    joined = directory / f"joined{fmt.extension}"
+    fingerprint = {"format_key": options.format_key, "sample_rate": options.sample_rate,
+                   "bitrate_kbps": options.bitrate_kbps, "source_identity": identity}
+
+    def segment_command(start: float, length: float, destination: Path) -> list[str]:
+        return _audio_command(source, options, info, destination, "matroska", start, length)
+
+    run_segmented("audio", identifier, source, fingerprint, duration,
+                  segment_command, joined, progress, control)
+    verified = probe_audio(joined)
+    if (not verified.codec or not verified.size_bytes or verified.size_bytes <= 0
+            or not verified.duration_seconds or abs(verified.duration_seconds - duration) > 1):
+        raise RuntimeError("合并音频校验失败；已保留检查点供重试")
+    if control and control.cancel_requested.is_set():
+        raise UserCancelled("任务已停止，已完成的分段已保留")
+    for index in range(10001):
+        suffix = "" if index == 0 else f"_{index}"
+        stem = _bounded_output_stem(source.stem, suffix, fmt.extension)
+        target = options.output_dir / f"{stem}{suffix}{fmt.extension}"
+        try:
+            _publish_audio(joined, target)
+            return target
+        except FileExistsError:
+            continue
+    raise FileExistsError("输出目录中同名文件过多，无法分配输出路径")

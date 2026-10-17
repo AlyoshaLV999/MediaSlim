@@ -12,6 +12,7 @@ from .core import (
     TranscodeStuck, STUCK_TIMEOUT_SECONDS, PROGRESS_POLL_INTERVAL_SECONDS,
     PROCESS_TERMINATE_GRACE_SECONDS, get_video_stream, get_codec_name,
     is_already_target, should_warn_efficiency, EFFICIENT_ACTION_TIMEOUT_SECONDS,
+    get_audio_streams,
     parse_fps, resolve_effective_fps, resolve_effective_max_bitrate,
     unique_output_path, build_ffmpeg_command, get_duration, ffprobe_json,
     validate_output, format_size, format_savings,
@@ -292,8 +293,9 @@ def transcode_video(
     progress_callback: ProgressCallback | None = None,
     control: ProcessControl | None = None,
     encoder: str | None = None,
+    checkpoint_id: str | None = None,
 ) -> dict:
-    """Probe, transcode with the chosen encoder, and validate one video for archiving."""
+    """Probe, encode and validate a video; desktop tasks can retain segment checkpoints."""
     if control and control.cancel_requested.is_set():
         return make_result("cancelled", input_path, None, "任务已停止")
     if not input_path.exists():
@@ -345,7 +347,11 @@ def transcode_video(
         max_bitrate,
     )
 
-    output_path = unique_output_path(input_path, output_dir)
+    if checkpoint_id is not None:
+        from .resume import checkpoint_directory
+        output_path = checkpoint_directory("video", checkpoint_id) / "joined.mp4"
+    else:
+        output_path = unique_output_path(input_path, output_dir)
     command = build_ffmpeg_command(
         input_path,
         output_path,
@@ -368,9 +374,60 @@ def transcode_video(
     print(f"\n正在转换 [{input_path.name}]{extra_text}")
 
     try:
-        result = run_ffmpeg_with_progress(
-            command, get_duration(source_info), progress_callback, control
-        )
+        if checkpoint_id is None:
+            result = run_ffmpeg_with_progress(
+                command, get_duration(source_info), progress_callback, control
+            )
+        else:
+            from .resume import run_segmented
+            source_stat = input_path.stat()
+            options = {
+                "codec": codec, "encoder": encoder, "crf": crf, "preset": preset,
+                "fps": effective_fps, "max_bitrate": effective_max_bitrate,
+                "source_identity": [source_stat.st_dev, source_stat.st_ino,
+                                    source_stat.st_size, source_stat.st_mtime_ns],
+            }
+
+            def segment_command(start: float, length: float, destination: Path,
+                                *, accurate: bool = False) -> list[str]:
+                args = build_ffmpeg_command(
+                    input_path, destination, codec, crf, preset, effective_fps,
+                    effective_max_bitrate, encoder,
+                )
+                mapping = args.index("-map")
+                args[mapping:mapping + 2] = ["-map", "0:v", "-map", "0:a?"]
+                position = args.index("-i")
+                if accurate:
+                    args[position + 2:position + 2] = ["-ss", f"{start:.6f}", "-t", f"{length:.6f}"]
+                else:
+                    # Fast input seeking needs normalized timestamps for video;
+                    # copied audio can otherwise begin at a different offset.
+                    args[1:1] = ["-copyts", "-start_at_zero"]
+                    position = args.index("-i")
+                    args[position:position] = ["-ss", f"{start:.6f}"]
+                    args[position + 4:position + 4] = ["-t", f"{length:.6f}"]
+                if "-vf" in args:
+                    filter_position = args.index("-vf") + 1
+                    args[filter_position] = "setpts=PTS-STARTPTS," + args[filter_position]
+                else:
+                    args[args.index("-c:a"):args.index("-c:a")] = ["-vf", "setpts=PTS-STARTPTS"]
+                return args
+
+            def valid_segment(path: Path, length: float) -> bool:
+                segment_info = ffprobe_json(path)
+                segment_duration = get_duration(segment_info) if segment_info else None
+                return bool(segment_info and get_video_stream(segment_info)
+                            and len(get_audio_streams(segment_info)) == len(get_audio_streams(source_info))
+                            and segment_duration is not None and abs(segment_duration - length) <= 1)
+
+            run_segmented("video", checkpoint_id, input_path, options,
+                          get_duration(source_info) or 0, segment_command,
+                          output_path, progress_callback, control,
+                          verify_segment=valid_segment,
+                          fallback_command=lambda start, length, destination: segment_command(
+                              start, length, destination, accurate=True),
+                          )
+            result = subprocess.CompletedProcess(command, 0, "", "")
     except UserCancelled as exc:
         output_path.unlink(missing_ok=True)
         return make_result("cancelled", input_path, None, str(exc))
@@ -393,7 +450,8 @@ def transcode_video(
 
     output_info = ffprobe_json(output_path)
     if output_info is None:
-        return make_result("error", input_path, output_path, "输出文件无法被 ffprobe 读取")
+        return make_result("error", input_path, None if checkpoint_id else output_path,
+                           "输出文件无法被 ffprobe 读取")
 
     valid, validation_errors = validate_output(
         source_info,
@@ -401,13 +459,14 @@ def transcode_video(
         expected_fps=effective_fps,
     )
     if not valid:
-        return make_result("error", input_path, output_path, "；".join(validation_errors))
+        return make_result("error", input_path, None if checkpoint_id else output_path,
+                           "；".join(validation_errors))
 
     source_size = input_path.stat().st_size
     output_size = output_path.stat().st_size
     if output_size <= 0:
         output_path.unlink(missing_ok=True)
-        return make_result("error", input_path, output_path, "输出文件大小为 0，已删除")
+        return make_result("error", input_path, None, "输出文件大小为 0，已删除")
 
     save_ratio = (source_size - output_size) / source_size if source_size else 0
     if save_ratio < min_save_ratio:
@@ -417,15 +476,29 @@ def transcode_video(
             f"节省 {format_savings(source_size, output_size)}。"
             "保留输出，但默认不建议删除原文件。"
         )
+        if checkpoint_id is not None:
+            output_path = _publish_checkpoint_video(input_path, output_dir, output_path)
         result_item = make_result("low_saving", input_path, output_path, msg)
         result_item["source_size"] = source_size
         result_item["output_size"] = output_size
         return result_item
 
+    if checkpoint_id is not None:
+        output_path = _publish_checkpoint_video(input_path, output_dir, output_path)
     result_item = make_result("success", input_path, output_path, "转码并校验成功")
     result_item["source_size"] = source_size
     result_item["output_size"] = output_size
     return result_item
 
 
-
+def _publish_checkpoint_video(source: Path, output_dir: Path, joined: Path) -> Path:
+    """Publish a validated checkpoint without overwriting another task's output."""
+    from .archive import _publish_unoccupied
+    for _ in range(10001):
+        target = unique_output_path(source, output_dir)
+        try:
+            _publish_unoccupied(joined, target)
+            return target
+        except FileExistsError:
+            continue
+    raise FileExistsError("输出目录中同名文件过多，无法分配输出路径")

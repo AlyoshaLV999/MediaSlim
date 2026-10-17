@@ -6,7 +6,7 @@ import math
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from uuid import uuid4
 
@@ -68,6 +68,8 @@ from .presets import METHOD_PRESETS
 from .guide import REFERENCE_FFMPEG_VERSION, guide_markdown
 from .output_view import OutputPanel
 from .queue_outcome import QueueOutcomeWidget
+from .queue_state import load_queue, media_fields, save_queue, saved_result
+from .resume import checkpoint_directory, checkpoint_progress, discard_checkpoint
 from .video_cell import VideoCellDelegate
 from .settings import data_directory, export_log, load_settings, save_settings, setup_logging
 
@@ -196,6 +198,7 @@ class TaskThread(QThread):
                             task.media.duration_seconds > media_seconds else -1.0,
                         output_bitrate,
                     ), control=self.control, encoder=task.encoder,
+                    checkpoint_id=task.identifier,
                 )
                 result["source_identity"] = (
                     source_stat.st_dev, source_stat.st_ino,
@@ -230,10 +233,17 @@ class MainWindow(QMainWindow):
         self.compare_fullscreen = False
         self.was_maximized = False
         self.skip_matching_codec = False
+        self._closing = False
         self.setWindowTitle("视频转码")
         self.resize(1120, 690)
         self.setMinimumSize(780, 500)
         self._build_ui()
+        self._loading_queue = False
+        self._queue_save_timer = QTimer(self)
+        self._queue_save_timer.setSingleShot(True)
+        self._queue_save_timer.setInterval(750)
+        self._queue_save_timer.timeout.connect(self._save_queue)
+        self.audio_panel.queue_changed.connect(self._queue_changed)
         try:
             settings = load_settings()
         except (OSError, ValueError) as error:
@@ -276,8 +286,108 @@ class MainWindow(QMainWindow):
         self.auto_archive.toggled.connect(self._save_settings)
         self.max_parallel_tasks.valueChanged.connect(self._parallelism_changed)
         self.audio_panel.settings_changed.connect(self._save_settings)
+        self._restore_queue()
         self._refresh_actions()
         self._refresh_advice()
+
+    def _queue_changed(self) -> None:
+        if not self._loading_queue and not self._queue_save_timer.isActive():
+            self._queue_save_timer.start()
+
+    def _save_queue(self) -> bool:
+        """Persist both queues before discarding any completed checkpoint."""
+        try:
+            save_queue([asdict(task) for task in self.tasks], self.audio_panel.export_queue())
+        except (OSError, TypeError, ValueError) as error:
+            LOG.exception("Cannot save task queues")
+            self.statusBar().showMessage(f"保存任务队列失败：{error}")
+            return False
+        for kind, tasks in (("video", self.tasks), ("audio", self.audio_panel.tasks)):
+            current_ids = {task.identifier for task in tasks}
+            for task in tasks:
+                if task.status in {"已完成", "已归档", "已跳过", "未归档"}:
+                    try:
+                        discard_checkpoint(kind, task.identifier)
+                    except OSError as error:
+                        LOG.warning("Cannot remove completed checkpoint %s: %s", task.identifier, error)
+            checkpoint_root = data_directory() / "checkpoints" / kind
+            if checkpoint_root.is_dir():
+                for directory in checkpoint_root.iterdir():
+                    if directory.is_dir() and directory.name not in current_ids:
+                        try:
+                            discard_checkpoint(kind, directory.name)
+                        except (OSError, ValueError) as error:
+                            LOG.warning("Cannot remove abandoned checkpoint %s: %s", directory, error)
+        return True
+
+    def _restore_queue(self) -> None:
+        """Recreate saved rows while treating interrupted workers as paused tasks."""
+        try:
+            video, audio = load_queue()
+        except (OSError, ValueError) as error:
+            LOG.warning("Cannot restore queues: %s", error)
+            self.statusBar().showMessage(f"无法读取已保存队列：{error}")
+            return
+        self._loading_queue = True
+        try:
+            for record in video:
+                try:
+                    if not isinstance(record, dict):
+                        raise ValueError("任务记录不是对象")
+                    identifier = record["identifier"]
+                    checkpoint_directory("video", identifier)
+                    source = Path(record["source"])
+                    output_dir = Path(record["output_dir"])
+                    codec = record["codec"]
+                    encoder = record["encoder"]
+                    crf = record["crf"]
+                    preset = record["preset"]
+                    fps = record.get("fps")
+                    max_bitrate = record.get("max_bitrate")
+                    if (not isinstance(codec, str) or not isinstance(encoder, str)
+                            or not isinstance(crf, int) or isinstance(crf, bool)
+                            or not isinstance(preset, str)
+                            or fps is not None and (not isinstance(fps, (int, float)) or not math.isfinite(fps))
+                            or max_bitrate is not None and (not isinstance(max_bitrate, str)
+                                                            or parse_bitrate(max_bitrate) is None)):
+                        raise ValueError("视频转换参数无效")
+                    resolve_encoder_preset(codec, preset, encoder)
+                    if source in self.task_ids:
+                        continue
+                    status = record.get("status")
+                    if status not in FINISHED | {"待开始", "已暂停"}:
+                        status = "已暂停"
+                    restored_result = saved_result(record.get("result"))
+                    if (record.get("status") in {"归档中", "待归档"}
+                            and restored_result and restored_result.get("output")
+                            and restored_result["output"].is_file()):
+                        status = "已完成"
+                    saved_progress = checkpoint_progress("video", identifier)
+                    if status in {"失败", "已停止"} and saved_progress:
+                        status = "已暂停"
+                    task = Task(
+                        identifier, source, codec, encoder, crf, preset, fps, max_bitrate,
+                        output_dir, record.get("auto_archive") is True,
+                        record.get("preserve_source") is True,
+                        media=VideoInfo(**media_fields(record.get("media"), VideoInfo)),
+                        status=status,
+                        progress=max(0, min(100, int(record.get("progress", 0)))),
+                        result=restored_result,
+                    )
+                    if status in {"已暂停", "失败", "已停止"}:
+                        task.progress = saved_progress
+                        if status == "已暂停":
+                            task.result = None
+                    self._insert_task(task)
+                except (KeyError, TypeError, ValueError, OSError) as error:
+                    LOG.warning("Skipping invalid saved video task: %s", error)
+            self.audio_panel.restore_queue(audio)
+        finally:
+            self._loading_queue = False
+        self._sync_output_sources()
+        self._refresh_comparison_pairs()
+        if self.tasks or self.audio_panel.tasks:
+            self.statusBar().showMessage("已恢复音视频任务队列；点击开始可续做未完成的转换")
 
     def _build_ui(self) -> None:
         host = QWidget()
@@ -907,6 +1017,14 @@ class MainWindow(QMainWindow):
             options.fps, options.max_bitrate, options.output_dir,
             options.auto_archive, options.preserve_source, media=info,
         )
+        self._insert_task(task, image)
+        if self.skip_matching_codec and self._can_skip_codec(task):
+            self._skip_matching_tasks([task])
+        self._refresh_actions()
+
+    def _insert_task(self, task: Task, image: bytes = b"") -> None:
+        """Paint an imported or restored video using its captured settings."""
+        path, info = task.source, task.media
         self.task_ids.add(path)
         self._sync_output_sources()
         self.tasks.append(task)
@@ -943,8 +1061,6 @@ class MainWindow(QMainWindow):
         remove_layout.addWidget(remove_button, 0, Qt.AlignmentFlag.AlignCenter)
         self.table.setCellWidget(row, 4, remove_cell)
         self._update_row(task)
-        if self.skip_matching_codec and self._can_skip_codec(task):
-            self._skip_matching_tasks([task])
         self._refresh_actions()
 
     def _selected(self) -> list[Task]:
@@ -975,6 +1091,7 @@ class MainWindow(QMainWindow):
         self._refresh_comparison_pairs()
         self._refresh_advice()
         self._refresh_actions()
+        self._queue_changed()
         return True
 
     def _remove_all_tasks(self) -> None:
@@ -1022,6 +1139,7 @@ class MainWindow(QMainWindow):
         else:
             outcome.show_progress(task)
         self._refresh_actions()
+        self._queue_changed()
 
     def _refresh_actions(self) -> None:
         if not hasattr(self, "table"):
@@ -1080,6 +1198,15 @@ class MainWindow(QMainWindow):
     def _queue_or_resume(self, task: Task) -> None:
         if task.status not in {"待开始", "已暂停", "暂停中", "失败", "已停止"}:
             return
+        if (task.status == "失败" and task.result
+                and task.result.get("status") == "archive_error"
+                and isinstance(task.result.get("output"), Path)
+                and task.result["output"].is_file()):
+            task.result["status"] = "success"
+            task.ready = True
+            task.status = "待归档"
+            self._update_row(task)
+            return
         if self.skip_matching_codec and self._can_skip_codec(task):
             self._skip_matching_tasks([task])
             return
@@ -1089,7 +1216,7 @@ class MainWindow(QMainWindow):
             task.status = "运行中"
         else:
             task.result = None
-            task.progress = 0
+            task.progress = checkpoint_progress("video", task.identifier)
             task.elapsed_seconds = 0.0
             task.remaining_seconds = None
             task.encode_speed = 0.0
@@ -1129,6 +1256,8 @@ class MainWindow(QMainWindow):
             self._update_row(task)
 
     def _schedule(self) -> None:
+        if self._closing:
+            return
         while len(self.active) < self.max_parallel_tasks.value():
             task = next((item for item in self.tasks
                          if item.ready and item.status in {"正在排队", "待归档"}), None)
@@ -1257,11 +1386,8 @@ class MainWindow(QMainWindow):
                 self.tuning_advice_layout.setDirection(direction)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._closing = True
         if self.active or self.audio_panel.active:
-            choice = QMessageBox.question(self, "退出程序", "当前任务仍在运行。停止任务并退出？")
-            if choice != QMessageBox.StandardButton.Yes:
-                event.ignore()
-                return
             workers = list(self.active.values())
             for worker in workers:
                 worker.control.cancel()
@@ -1269,25 +1395,36 @@ class MainWindow(QMainWindow):
             for worker in workers:
                 timeout_ms = max(0, int((deadline - time.monotonic()) * 1000))
                 if not worker.wait(timeout_ms):
+                    self._closing = False
                     event.ignore()
                     self.statusBar().showMessage("正在等待视频任务结束，请稍后重试退出")
                     return
         if self.importer:
             self.importer.requestInterruption()
             if not self.importer.wait(10000):
+                self._closing = False
                 event.ignore()
                 self.statusBar().showMessage("正在等待视频预览读取结束，请稍后重试退出")
                 return
         if not self.output_panel.stop_scan():
+            self._closing = False
             event.ignore()
             self.statusBar().showMessage("正在等待输出目录读取结束，请稍后重试退出")
             return
         if not self.audio_panel.shutdown():
+            self._closing = False
             event.ignore()
             self.statusBar().showMessage("正在等待音频任务结束，请稍后重试退出")
             return
+        QApplication.processEvents()
         self.compare_panel.shutdown()
         self._save_settings()
+        self._queue_save_timer.stop()
+        if not self._save_queue():
+            self._closing = False
+            self.audio_panel._closing = False
+            event.ignore()
+            return
         super().closeEvent(event)
 
 
@@ -1302,5 +1439,3 @@ def main() -> None:
     window = MainWindow(log_path)
     window.show()
     sys.exit(app.exec())
-
-

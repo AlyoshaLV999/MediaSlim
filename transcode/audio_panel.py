@@ -3,7 +3,7 @@
 import logging
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from collections.abc import Callable
 from uuid import uuid4
@@ -25,6 +25,8 @@ from .audio_core import (
 from .core import TranscodeStuck, UserCancelled
 from .media_info import format_media_size
 from .process import ProcessControl
+from .queue_state import media_fields
+from .resume import checkpoint_directory, checkpoint_progress
 from .queue_outcome import QueueOutcomeWidget
 from .video_cell import VideoCellDelegate
 
@@ -168,7 +170,8 @@ class AudioWorker(QThread):
 
         try:
             source_stat = task.source.stat()
-            output = transcode_audio(task.source, task.options, task.media, progress, self.control)
+            output = transcode_audio(task.source, task.options, task.media, progress,
+                                     self.control, checkpoint_id=task.identifier)
             if self.control.cancel_requested.is_set():
                 status, message = "已停止", "转码已完成，但停止操作取消了归档；输出文件已保留"
             elif task.auto_archive:
@@ -181,7 +184,7 @@ class AudioWorker(QThread):
             self.result_ready.emit(task.identifier, status, output, message)
             LOG.info("Audio converted %s -> %s", task.source, output)
         except UserCancelled:
-            self.result_ready.emit(task.identifier, "已停止", None, "任务已停止，临时输出已清理")
+            self.result_ready.emit(task.identifier, "已停止", None, "任务已停止，已完成分段可在下次启动时续做")
         except (OSError, ValueError, RuntimeError, TranscodeStuck) as error:
             LOG.exception("Audio conversion failed: %s", task.source)
             self.result_ready.emit(task.identifier, "失败", output, str(error))
@@ -215,6 +218,7 @@ class AudioPanel(QWidget):
     sources_changed = Signal()
     activity_changed = Signal()
     output_changed = Signal()
+    queue_changed = Signal()
 
     def __init__(self, output_directory: Callable[[], Path]) -> None:
         super().__init__()
@@ -586,6 +590,13 @@ class AudioPanel(QWidget):
         if path in self.task_ids:
             return
         task = AudioTask(uuid4().hex, path, options, info, auto_archive)
+        self._insert_task(task)
+        if self.skip_matching_format_enabled and self._can_skip_format(task):
+            self._skip_matching_tasks([task])
+
+    def _insert_task(self, task: AudioTask) -> None:
+        """Paint an imported or restored task without changing its saved settings."""
+        path, info = task.source, task.media
         self.task_ids.add(path)
         self.tasks.append(task)
         self.sources_changed.emit()
@@ -608,8 +619,47 @@ class AudioPanel(QWidget):
         remove.clicked.connect(lambda _checked=False, item=task: self._remove_task(item))
         self.table.setCellWidget(row, 4, remove)
         self._update_row(task)
-        if self.skip_matching_format_enabled and self._can_skip_format(task):
-            self._skip_matching_tasks([task])
+
+    def export_queue(self) -> list[dict]:
+        """Return task snapshots; active processes are intentionally excluded."""
+        return [asdict(task) for task in self.tasks]
+
+    def restore_queue(self, records: list[dict]) -> None:
+        """Restore idle rows, keeping interrupted work paused until the user starts it."""
+        for record in records:
+            try:
+                if not isinstance(record, dict):
+                    raise ValueError("任务记录不是对象")
+                identifier = record["identifier"]
+                checkpoint_directory("audio", identifier)
+                source = Path(record["source"])
+                options_data = record["options"]
+                if not isinstance(options_data, dict) or not isinstance(options_data.get("output_dir"), str):
+                    raise ValueError("音频参数无效")
+                options = AudioOptions(options_data["format_key"], options_data.get("sample_rate"),
+                                       options_data.get("bitrate_kbps"), Path(options_data["output_dir"]))
+                options.validate()
+                if source in self.task_ids:
+                    continue
+                status = record.get("status")
+                if status not in {"待开始", "已暂停", "失败", "已停止", "已完成", "已归档", "已跳过", "输出已删除"}:
+                    status = "已暂停"
+                saved_progress = checkpoint_progress("audio", identifier)
+                if status in {"失败", "已停止"} and saved_progress:
+                    status = "已暂停"
+                output = record.get("output")
+                task = AudioTask(
+                    identifier, source, options, AudioInfo(**media_fields(record.get("media"), AudioInfo)),
+                    auto_archive=record.get("auto_archive") is True, status=status,
+                    progress=max(0, min(100, int(record.get("progress", 0)))),
+                    output=Path(output) if isinstance(output, str) and output else None,
+                    message=str(record.get("message") or ""),
+                )
+                if status in {"已暂停", "失败", "已停止"}:
+                    task.progress = saved_progress
+                self._insert_task(task)
+            except (KeyError, TypeError, ValueError, OSError) as error:
+                LOG.warning("Skipping invalid saved audio task: %s", error)
 
     def _selected(self) -> list[AudioTask]:
         return [self.tasks[index.row()] for index in self.table.selectionModel().selectedRows()]
@@ -629,6 +679,7 @@ class AudioPanel(QWidget):
         if isinstance(remove, QPushButton):
             remove.setEnabled(task.identifier not in self.active)
         self._refresh_actions()
+        self.queue_changed.emit()
 
     def _refresh_actions(self) -> None:
         selected = self._selected()
@@ -697,6 +748,7 @@ class AudioPanel(QWidget):
             self.table.item(following, 0).setText(str(following + 1))
         self.sources_changed.emit()
         self._refresh_actions()
+        self.queue_changed.emit()
         return True
 
     def _remove_all(self) -> None:
@@ -717,7 +769,7 @@ class AudioPanel(QWidget):
             else:
                 task.ready = True
                 task.status = "正在排队"
-                task.progress = 0
+                task.progress = checkpoint_progress("audio", task.identifier)
                 task.elapsed_seconds = 0.0
                 task.remaining_seconds = None
                 task.encode_speed = 0.0
@@ -824,7 +876,7 @@ class AudioPanel(QWidget):
         self._schedule()
 
     def shutdown(self) -> bool:
-        """Stop owned workers before their widgets can be destroyed."""
+        """Stop owned workers while preserving committed segments for the next run."""
         self._closing = True
         workers = list(self.active.values())
         for worker in workers:

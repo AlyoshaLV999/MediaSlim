@@ -1,0 +1,196 @@
+"""Durable, source-bound segment checkpoints for desktop audio and video tasks."""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import re
+import shutil
+from collections.abc import Callable
+from pathlib import Path
+
+from .core import UserCancelled
+from .process import ProcessControl, ProgressCallback, run_ffmpeg_with_progress
+from .settings import data_directory
+
+LOG = logging.getLogger(__name__)
+SEGMENT_SECONDS = 15
+_IDENTIFIER = re.compile(r"[0-9a-f]{32}\Z")
+
+
+def checkpoint_directory(kind: str, identifier: str) -> Path:
+    """Locate a private checkpoint without accepting path components from saved data."""
+    if kind not in {"audio", "video"} or not _IDENTIFIER.fullmatch(identifier):
+        raise ValueError("无效的任务检查点标识")
+    return data_directory() / "checkpoints" / kind / identifier
+
+
+def discard_checkpoint(kind: str, identifier: str) -> None:
+    """Remove private segments only after the corresponding queue entry is removed or saved complete."""
+    shutil.rmtree(checkpoint_directory(kind, identifier), ignore_errors=False)
+
+
+def checkpoint_progress(kind: str, identifier: str) -> int:
+    """Return the last committed percentage for display, without trusting incomplete fragments."""
+    try:
+        manifest = json.loads((checkpoint_directory(kind, identifier) / "state.json").read_text(encoding="utf-8"))
+        count = manifest["completed"]
+        duration = manifest["duration"]
+        if isinstance(count, int) and not isinstance(count, bool) and isinstance(duration, (int, float)) and duration > 0:
+            return min(99, int(min(count * SEGMENT_SECONDS, duration) / duration * 100))
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return 0
+
+
+def _atomic_json(path: Path, value: dict) -> None:
+    temporary = path.with_suffix(".tmp")
+    try:
+        with temporary.open("w", encoding="utf-8") as stream:
+            json.dump(value, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _identity(source: Path) -> list[int]:
+    stat = source.stat()
+    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]
+
+
+def _manifest(kind: str, identifier: str, source: Path, options: dict,
+              duration: float) -> tuple[Path, int]:
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("无法获取有效媒体时长，不能建立可恢复的转换检查点")
+    directory = checkpoint_directory(kind, identifier)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "state.json"
+    expected = {"version": 1, "source": str(source.resolve()),
+                "identity": _identity(source), "options": options, "duration": duration}
+    if path.exists():
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise ValueError("检查点损坏；请从队列移除该任务后重新添加") from error
+        if not isinstance(saved, dict) or any(saved.get(key) != value for key, value in expected.items()):
+            raise ValueError("源文件或转换参数已变化；请从队列移除该任务后重新添加")
+        completed = saved.get("completed")
+        if (not isinstance(completed, int) or isinstance(completed, bool)
+                or not 0 <= completed <= math.ceil(duration / SEGMENT_SECONDS)):
+            raise ValueError("检查点段数无效；请从队列移除该任务后重新添加")
+    else:
+        completed = 0
+        _atomic_json(path, {**expected, "completed": 0})
+    for index in range(completed):
+        extension = ".mp4" if kind == "video" else ".mkv"
+        segment = directory / f"{index:06d}{extension}"
+        if not segment.is_file() or segment.stat().st_size == 0:
+            raise ValueError("已保存的转换分段缺失；请从队列移除该任务后重新添加")
+    return directory, completed
+
+
+def run_segmented(
+    kind: str, identifier: str, source: Path, options: dict, duration: float,
+    command_for_segment: Callable[[float, float, Path], list[str]],
+    joined: Path, progress: ProgressCallback | None, control: ProcessControl | None,
+    verify_segment: Callable[[Path, float], bool] | None = None,
+    fallback_command: Callable[[float, float, Path], list[str]] | None = None,
+) -> Path:
+    """Commit each complete segment, then remux them; cancellation retains committed work.
+
+    Every invocation verifies the source identity and settings. The active segment
+    and joined file are disposable; the manifest advances only after a segment
+    has been encoded and atomically renamed.
+    """
+    directory, completed = _manifest(kind, identifier, source, options, duration)
+    total = math.ceil(duration / SEGMENT_SECONDS)
+    elapsed_before = 0.0
+    extension = ".mp4" if kind == "video" else ".mkv"
+    for index in range(completed, total):
+        if control and control.cancel_requested.is_set():
+            raise UserCancelled("任务已停止，已完成的分段已保留")
+        start = index * SEGMENT_SECONDS
+        length = min(SEGMENT_SECONDS, duration - start)
+        segment = directory / f"{index:06d}{extension}"
+        partial = directory / f"{index:06d}.partial{extension}"
+        partial.unlink(missing_ok=True)
+
+        def report(_percent: float | None, seconds: float, elapsed: float, bitrate: float) -> None:
+            if progress:
+                position = min(start + seconds, duration)
+                progress(min(99.0, position / duration * 100), position,
+                         max(0.001, elapsed_before + elapsed), bitrate)
+
+        try:
+            result = run_ffmpeg_with_progress(
+                command_for_segment(start, length, partial), length, report, control,
+            )
+            if result.returncode:
+                raise RuntimeError(f"FFmpeg 分段转换失败：{result.stderr[-1000:]}")
+            if (partial.is_file() and verify_segment is not None
+                    and not verify_segment(partial, length) and fallback_command is not None):
+                LOG.warning("Fast seek omitted a stream in %s segment %s; retrying with accurate seek", kind, index)
+                partial.unlink()
+                result = run_ffmpeg_with_progress(
+                    fallback_command(start, length, partial), length, report, control,
+                )
+                if result.returncode:
+                    raise RuntimeError(f"FFmpeg 精确定位转换失败：{result.stderr[-1000:]}")
+            if not partial.is_file() or partial.stat().st_size == 0:
+                raise RuntimeError("FFmpeg 未生成有效的转换分段")
+            if verify_segment is not None and not verify_segment(partial, length):
+                raise RuntimeError("转换分段缺少媒体流或时长异常；已保留之前完成的检查点")
+            if _identity(source) != options["source_identity"]:
+                raise RuntimeError("转换期间源文件发生变化；已保留检查点供排查")
+            partial.replace(segment)
+            _atomic_json(directory / "state.json", {
+                "version": 1, "source": str(source.resolve()),
+                "identity": options["source_identity"], "options": options,
+                "duration": duration, "completed": index + 1,
+            })
+            if progress:
+                progress(min(99.0, (start + length) / duration * 100),
+                         start + length, max(0.001, elapsed_before + length), 0.0)
+        finally:
+            partial.unlink(missing_ok=True)
+        elapsed_before += length
+
+    if control and control.cancel_requested.is_set():
+        raise UserCancelled("任务已停止，已完成的分段已保留")
+    # FFmpeg concat's file list lives beside the chunks; simple relative names
+    # avoid quoting any user-controlled path in the demuxer script.
+    listing = directory / "segments.ffconcat"
+    listing.write_text("ffconcat version 1.0\n" + "".join(
+        f"file '{index:06d}{extension}'\n" for index in range(total)
+    ), encoding="utf-8")
+    if _identity(source) != options["source_identity"]:
+        raise RuntimeError("合并前源文件发生变化；已保留检查点供排查")
+    joined.unlink(missing_ok=True)
+    try:
+        command = ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
+                   "-f", "concat", "-safe", "1", "-i", str(listing)]
+        if kind == "video":
+            # Sparse subtitles cannot be sliced reliably with input seeking.
+            # Copy their original timeline only once during final remux.
+            command += ["-i", str(source), "-map", "0:v", "-map", "0:a?",
+                        "-map", "1:s?", "-map", "1:d?", "-map", "1:t?",
+                        "-map_metadata", "1", "-map_chapters", "1"]
+        else:
+            command += ["-map", "0"]
+        # FLAC STREAMINFO carries the first segment's sample count. Re-encoding
+        # losslessly writes an accurate count for the whole concatenated stream.
+        command += ["-c:a", "flac"] if kind == "audio" and joined.suffix == ".flac" else ["-c", "copy"]
+        if kind == "video":
+            command += ["-movflags", "+faststart"]
+        command += ["-progress", "pipe:1", str(joined)]
+        result = run_ffmpeg_with_progress(command, duration, lambda *_: None, control)
+        if result.returncode or not joined.is_file() or joined.stat().st_size == 0:
+            raise RuntimeError(f"合并转换分段失败：{result.stderr[-1000:]}")
+        return joined
+    except (UserCancelled, OSError, RuntimeError):
+        joined.unlink(missing_ok=True)
+        raise
