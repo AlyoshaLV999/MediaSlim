@@ -1,4 +1,4 @@
-"""Desktop output directory browser and guarded deletion of video files."""
+"""Desktop browser and guarded deletion of video and audio output files."""
 
 import logging
 import os
@@ -10,14 +10,17 @@ from PySide6.QtWidgets import (
     QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from .audio_core import AUDIO_EXTENSIONS
 from .core import VIDEO_EXTENSIONS, format_size
+
+OUTPUT_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 
 
 LOG = logging.getLogger(__name__)
 
 
 class OutputScanThread(QThread):
-    """List immediate video files without blocking Qt on slow disks."""
+    """List immediate media files without blocking Qt on slow disks."""
 
     items_ready = Signal(object)
     error = Signal(str)
@@ -35,7 +38,7 @@ class OutputScanThread(QThread):
                         if self.isInterruptionRequested():
                             return
                         if (not entry.is_symlink() and entry.is_file()
-                                and Path(entry.name).suffix.lower() in VIDEO_EXTENSIONS):
+                                and Path(entry.name).suffix.lower() in OUTPUT_EXTENSIONS):
                             items.append((Path(entry.path), entry.stat().st_size))
             items.sort(key=lambda item: item[0].name.casefold())
             self.items_ready.emit(items)
@@ -68,19 +71,23 @@ class OutputPanel(QWidget):
         path_row = QHBoxLayout()
         path_row.addWidget(QLabel("输出目录"))
         self.output_path = QLineEdit()
-        self.output_path.setPlaceholderText("选择转码文件的临时输出目录")
+        self.output_path.setPlaceholderText("选择视频和音频共用的输出目录")
         browse = QPushButton("浏览…")
         browse.clicked.connect(self._choose_output)
+        apply = QPushButton("应用")
+        apply.setToolTip("保存共用输出目录；仅新加入的任务使用")
+        apply.clicked.connect(self._apply_directory)
         refresh = QPushButton("↻ 刷新")
         refresh.clicked.connect(self.refresh)
         path_row.addWidget(self.output_path, 1)
         path_row.addWidget(browse)
+        path_row.addWidget(apply)
         path_row.addWidget(refresh)
         layout.addLayout(path_row)
-        self.hint = QLabel("当前目录的视频文件")
+        self.hint = QLabel("当前目录的视频和音频文件")
         layout.addWidget(self.hint)
         self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["视频", "大小", "对比", "操作"])
+        self.table.setHorizontalHeaderLabels(["文件", "大小", "对比", "操作"])
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -92,7 +99,7 @@ class OutputPanel(QWidget):
         self.refresh_timer.setSingleShot(True)
         self.refresh_timer.timeout.connect(self.refresh)
         self.output_path.textChanged.connect(self.schedule_refresh)
-        self.output_path.editingFinished.connect(self.directory_changed.emit)
+        self.output_path.editingFinished.connect(self._apply_directory)
 
     def directory(self) -> Path:
         """Return the selected directory, or reject an empty input."""
@@ -105,7 +112,16 @@ class OutputPanel(QWidget):
         folder = QFileDialog.getExistingDirectory(self, "选择输出目录", self.output_path.text())
         if folder:
             self.output_path.setText(folder)
-            self.directory_changed.emit()
+            self._apply_directory()
+
+    def _apply_directory(self) -> None:
+        """Accept a selected directory for subsequent video and audio imports."""
+        try:
+            self.directory()
+        except (ValueError, OSError) as error:
+            self.status_message.emit(str(error))
+            return
+        self.directory_changed.emit()
 
     def schedule_refresh(self) -> None:
         self.refresh_timer.start(350)
@@ -146,7 +162,7 @@ class OutputPanel(QWidget):
             self.table.setItem(row, 0, title)
             self.table.setItem(row, 1, QTableWidgetItem(format_size(size)))
             source = self.pairs.get(path)
-            if source and source.is_file() and path.is_file():
+            if path.suffix.lower() in VIDEO_EXTENSIONS and source and source.is_file() and path.is_file():
                 compare = QPushButton("对比")
                 compare.setToolTip(f"并排播放原视频 {source.name} 与 {path.name}")
                 compare.setEnabled(not self.busy)
@@ -162,7 +178,7 @@ class OutputPanel(QWidget):
             delete.setEnabled(not self.busy and path.resolve() not in self.source_paths)
             delete.clicked.connect(lambda _checked=False, file=path: self._delete(file))
             self.table.setCellWidget(row, 3, delete)
-        self.hint.setText(f"当前目录的视频文件：{len(items)} 个（不包含子目录）")
+        self.hint.setText(f"当前目录的视频和音频文件：{len(items)} 个（不包含子目录）")
 
     def _scan_error(self, worker: OutputScanThread, message: str) -> None:
         try:
@@ -186,7 +202,7 @@ class OutputPanel(QWidget):
         self._update_buttons()
 
     def set_sources(self, paths: set[Path]) -> None:
-        """Protect queue source videos even if the output folder overlaps them."""
+        """Protect queue source files even if the output folder overlaps them."""
         self.source_paths = paths.copy()
         self._update_buttons()
 
@@ -220,7 +236,7 @@ class OutputPanel(QWidget):
             root = self.directory()
             if (path.is_symlink() or not path.is_file() or
                     path.resolve(strict=True).parent != root or
-                    path.suffix.lower() not in VIDEO_EXTENSIONS or
+                    path.suffix.lower() not in OUTPUT_EXTENSIONS or
                     path.resolve() in self.source_paths):
                 self.status_message.emit("文件已变化或属于队列源文件，已取消删除")
                 self.schedule_refresh()
@@ -231,15 +247,16 @@ class OutputPanel(QWidget):
             self.schedule_refresh()
             return
         if QMessageBox.question(
-            self, "永久删除输出视频", f"确定永久删除此文件？\n{path}",
+            self, "永久删除输出文件", f"确定永久删除此文件？\n{path}",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         ) != QMessageBox.StandardButton.Yes:
             return
         self.file_deleting.emit(path)
         try:
-            if (self.busy or path.is_symlink() or
+            if (self.busy or path.is_symlink() or not path.is_file() or
                     path.resolve(strict=True).parent != self.directory() or
+                    path.suffix.lower() not in OUTPUT_EXTENSIONS or
                     path.resolve() in self.source_paths or
                     (path.stat().st_dev, path.stat().st_ino) != (original.st_dev, original.st_ino)):
                 raise ValueError("输出目录或文件状态已变化")

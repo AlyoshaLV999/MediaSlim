@@ -4,12 +4,13 @@ import logging
 import math
 from dataclasses import dataclass
 from pathlib import Path
+from collections.abc import Callable
 from uuid import uuid4
 
 from PySide6.QtCore import QThread, Signal, Qt
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QGroupBox,
-    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPushButton, QTableWidget,
+    QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QGroupBox,
+    QHBoxLayout, QHeaderView, QLabel, QPushButton, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -22,7 +23,6 @@ from .core import TranscodeStuck, UserCancelled
 from .media_info import format_media_size
 from .process import ProcessControl
 from .queue_outcome import QueueOutcomeWidget
-from .settings import data_directory
 from .video_cell import VideoCellDelegate
 
 
@@ -137,13 +137,17 @@ def audio_badges(info: AudioInfo) -> list[tuple[str, str]]:
 
 
 class AudioPanel(QWidget):
-    """Provide an independent audio queue with the same video-row visual language."""
+    """Provide an audio queue that snapshots the shared output directory on import."""
 
     status_message = Signal(str)
     settings_changed = Signal()
+    sources_changed = Signal()
+    activity_changed = Signal()
+    output_changed = Signal()
 
-    def __init__(self) -> None:
+    def __init__(self, output_directory: Callable[[], Path]) -> None:
         super().__init__()
+        self.output_directory = output_directory
         self.tasks: list[AudioTask] = []
         self.task_ids: set[Path] = set()
         self.importer: AudioImportThread | None = None
@@ -173,12 +177,21 @@ class AudioPanel(QWidget):
         settings_layout.setSpacing(6)
         options_row = QHBoxLayout()
         options_row.setSpacing(8)
-        options_row.addWidget(QLabel("格式"))
-        self.format = QComboBox()
+        settings_layout.addWidget(QLabel("格式"))
+        format_row = QHBoxLayout()
+        format_row.setSpacing(6)
+        self.format_group = QButtonGroup(self)
+        self.format_buttons: dict[str, QPushButton] = {}
         for key, spec in AUDIO_FORMATS.items():
-            self.format.addItem(spec.label, key)
-        self.format.setFixedWidth(145)
-        options_row.addWidget(self.format)
+            button = QPushButton(spec.label)
+            button.setCheckable(True)
+            button.setProperty("format_key", key)
+            self.format_group.addButton(button)
+            self.format_buttons[key] = button
+            format_row.addWidget(button)
+        self.format_buttons["mp3"].setChecked(True)
+        format_row.addStretch()
+        settings_layout.addLayout(format_row)
         options_row.addWidget(QLabel("采样频率"))
         self.sample_rate = QComboBox()
         self.sample_rate.addItem("自动 · 优先原采样", None)
@@ -195,34 +208,29 @@ class AudioPanel(QWidget):
         options_row.addWidget(self.bitrate)
         options_row.addStretch()
         settings_layout.addLayout(options_row)
-        path_row = QHBoxLayout()
-        path_row.addWidget(QLabel("输出目录"))
-        self.output_path = QLineEdit(str(data_directory() / "audio_output"))
-        self.output_path.setToolTip("音频任务单独使用此输出目录；原文件始终保留")
-        self.browse = QPushButton("浏览…")
-        self.browse.clicked.connect(self._browse_output)
-        path_row.addWidget(self.output_path, 1)
-        path_row.addWidget(self.browse)
-        settings_layout.addLayout(path_row)
-        self.format.currentIndexChanged.connect(self._format_changed)
-        self.format.currentIndexChanged.connect(lambda _index: self.settings_changed.emit())
+        directory_hint = QLabel("音频和视频共用“输出”页的目录；加入队列时保存当时的路径。")
+        directory_hint.setWordWrap(True)
+        settings_layout.addWidget(directory_hint)
+        self.format_group.buttonClicked.connect(self._format_changed)
+        self.format_group.buttonClicked.connect(lambda _button: self.settings_changed.emit())
         self.sample_rate.currentIndexChanged.connect(lambda _index: self.settings_changed.emit())
         self.bitrate.currentIndexChanged.connect(lambda _index: self.settings_changed.emit())
-        self.output_path.editingFinished.connect(self.settings_changed.emit)
         layout.addWidget(settings)
 
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["音频 · 源信息", "状态", "进度 / 结果位置", "操作"])
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["序号", "音频 · 源信息", "状态", "进度 / 结果位置", "操作"])
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(1, 94)
-        self.table.setColumnWidth(3, 48)
-        self.table.setItemDelegateForColumn(0, VideoCellDelegate(self.table))
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(0, 52)
+        self.table.setColumnWidth(2, 94)
+        self.table.setColumnWidth(4, 48)
+        self.table.setItemDelegateForColumn(1, VideoCellDelegate(self.table))
         self.table.itemSelectionChanged.connect(self._refresh_actions)
         layout.addWidget(self.table, 1)
         actions = QHBoxLayout()
@@ -249,31 +257,31 @@ class AudioPanel(QWidget):
     def restore_settings(self, values: dict[str, object]) -> None:
         """Restore optional audio preferences without altering old video settings."""
         key = values.get("audio_format")
-        index = self.format.findData(key)
-        if index >= 0:
-            self.format.setCurrentIndex(index)
+        if isinstance(key, str) and key in self.format_buttons:
+            self.format_buttons[key].setChecked(True)
         index = self.sample_rate.findData(values.get("audio_sample_rate"))
         if index >= 0:
             self.sample_rate.setCurrentIndex(index)
         index = self.bitrate.findData(values.get("audio_bitrate_kbps"))
         if index >= 0:
             self.bitrate.setCurrentIndex(index)
-        path = values.get("audio_output_dir")
-        if isinstance(path, str) and path.strip():
-            self.output_path.setText(path)
         self._format_changed()
 
     def settings(self) -> dict[str, object]:
         """Return only preferences; queue entries already own their snapshots."""
         return {
-            "audio_format": self.format.currentData(),
+            "audio_format": self._format_key(),
             "audio_sample_rate": self.sample_rate.currentData(),
             "audio_bitrate_kbps": self.bitrate.currentData(),
-            "audio_output_dir": self.output_path.text().strip(),
         }
 
+    def _format_key(self) -> str:
+        """Return the selected format key shared by UI settings and encoding."""
+        button = self.format_group.checkedButton()
+        return str(button.property("format_key")) if button else "mp3"
+
     def _format_changed(self, *_args: object) -> None:
-        key = str(self.format.currentData())
+        key = self._format_key()
         lossy = AUDIO_FORMATS[key].lossy
         self.bitrate.setEnabled(lossy)
         self.bitrate.setToolTip("无损格式不使用目标码率" if not lossy else "有损编码的目标平均码率")
@@ -291,22 +299,14 @@ class AudioPanel(QWidget):
             self.bitrate.setCurrentIndex(self.bitrate.findData(192))
 
     def _options(self) -> AudioOptions:
-        raw = self.output_path.text().strip()
-        if not raw:
-            raise ValueError("请先指定音频输出目录")
+        key = self._format_key()
         options = AudioOptions(
-            str(self.format.currentData()), self.sample_rate.currentData(),
-            self.bitrate.currentData() if AUDIO_FORMATS[str(self.format.currentData())].lossy else None,
-            Path(raw).expanduser().resolve(),
+            key, self.sample_rate.currentData(),
+            self.bitrate.currentData() if AUDIO_FORMATS[key].lossy else None,
+            self.output_directory(),
         )
         options.validate()
         return options
-
-    def _browse_output(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "选择音频输出目录", self.output_path.text())
-        if folder:
-            self.output_path.setText(folder)
-            self.settings_changed.emit()
 
     def _choose_files(self) -> None:
         filters = ("音频文件 (" + " ".join(f"*{extension}" for extension in sorted(AUDIO_EXTENSIONS))
@@ -357,21 +357,25 @@ class AudioPanel(QWidget):
         task = AudioTask(uuid4().hex, path, options, info)
         self.task_ids.add(path)
         self.tasks.append(task)
+        self.sources_changed.emit()
         row = self.table.rowCount()
         self.table.insertRow(row)
         self.table.setRowHeight(row, 104)
+        number = QTableWidgetItem(str(row + 1))
+        number.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.table.setItem(row, 0, number)
         title = QTableWidgetItem(path.name)
         badges = audio_badges(info)
         title.setData(Qt.ItemDataRole.UserRole, badges)
         title.setToolTip("\n".join([str(path), *(text for text, _ in badges)]))
-        self.table.setItem(row, 0, title)
-        self.table.setItem(row, 1, QTableWidgetItem())
-        self.table.setCellWidget(row, 2, QueueOutcomeWidget())
+        self.table.setItem(row, 1, title)
+        self.table.setItem(row, 2, QTableWidgetItem())
+        self.table.setCellWidget(row, 3, QueueOutcomeWidget())
         remove = QPushButton("×")
         remove.setAccessibleName(f"从音频队列移除 {path.name}")
         remove.setToolTip("从队列移除，不删除源文件或输出文件")
         remove.clicked.connect(lambda _checked=False, item=task: self._remove_task(item))
-        self.table.setCellWidget(row, 3, remove)
+        self.table.setCellWidget(row, 4, remove)
         self._update_row(task)
 
     def _selected(self) -> list[AudioTask]:
@@ -379,27 +383,27 @@ class AudioPanel(QWidget):
 
     def _update_row(self, task: AudioTask) -> None:
         row = self.tasks.index(task)
-        item = self.table.item(row, 1)
+        item = self.table.item(row, 2)
         item.setText(task.status)
         item.setToolTip(task.message or task.status)
-        outcome = self.table.cellWidget(row, 2)
+        outcome = self.table.cellWidget(row, 3)
         assert isinstance(outcome, QueueOutcomeWidget)
-        if task.status in {"已完成", "失败", "已停止"}:
+        if task.status in {"已完成", "失败", "已停止", "输出已删除"}:
             outcome.show_result(task.output, task.message)
         else:
             outcome.show_progress(task)
-        remove = self.table.cellWidget(row, 3)
+        remove = self.table.cellWidget(row, 4)
         if isinstance(remove, QPushButton):
             remove.setEnabled(not (self.active and self.active.task is task))
         self._refresh_actions()
 
     def _refresh_actions(self) -> None:
         selected = self._selected()
-        resumable = {"待开始", "已暂停", "暂停中", "失败", "已停止"}
+        resumable = {"待开始", "已暂停", "暂停中", "失败", "已停止", "输出已删除"}
         pauseable = {"待开始", "正在排队", "运行中"}
         self.start_one.setEnabled(any(task.status in resumable for task in selected))
         self.pause_one.setEnabled(any(task.status in pauseable for task in selected))
-        self.stop_one.setEnabled(any(task.status not in {"已完成", "失败", "已停止"} for task in selected))
+        self.stop_one.setEnabled(any(task.status not in {"已完成", "失败", "已停止", "输出已删除"} for task in selected))
         self.start_all.setEnabled(any(task.status in resumable for task in self.tasks))
         self.pause_all.setEnabled(any(task.status in pauseable for task in self.tasks))
         self.remove_all.setEnabled(any(not (self.active and self.active.task is task)
@@ -417,6 +421,9 @@ class AudioPanel(QWidget):
         self.table.removeRow(row)
         self.tasks.pop(row)
         self.task_ids.discard(task.source)
+        for following in range(row, self.table.rowCount()):
+            self.table.item(following, 0).setText(str(following + 1))
+        self.sources_changed.emit()
         self._refresh_actions()
         return True
 
@@ -426,7 +433,7 @@ class AudioPanel(QWidget):
 
     def _start(self, tasks: list[AudioTask]) -> None:
         for task in list(tasks):
-            if task.status not in {"待开始", "已暂停", "暂停中", "失败", "已停止"}:
+            if task.status not in {"待开始", "已暂停", "暂停中", "失败", "已停止", "输出已删除"}:
                 continue
             if self.active and self.active.task is task:
                 self.active.control.resume()
@@ -459,7 +466,7 @@ class AudioPanel(QWidget):
             if self.active and self.active.task is task:
                 self.active.control.cancel()
                 task.status = "正在停止"
-            elif task.status not in {"已完成", "失败", "已停止"}:
+            elif task.status not in {"已完成", "失败", "已停止", "输出已删除"}:
                 task.ready = False
                 task.status = "已停止"
                 task.message = "任务已停止"
@@ -477,6 +484,7 @@ class AudioPanel(QWidget):
         self._update_row(task)
         worker = AudioWorker(task)
         self.active = worker
+        self.activity_changed.emit()
         worker.progress_changed.connect(self._progress)
         worker.state_changed.connect(self._state)
         worker.result_ready.connect(self._result)
@@ -511,12 +519,23 @@ class AudioPanel(QWidget):
         if status == "已完成":
             task.progress = 100
         self._update_row(task)
+        self.output_changed.emit()
         self.status_message.emit(f"{task.source.name}：{status} — {message}")
+
+    def output_deleted(self, path: Path) -> None:
+        """Reflect deletion from the shared output browser in completed queue rows."""
+        for task in self.tasks:
+            if task.output == path:
+                task.output = None
+                task.status = "输出已删除"
+                task.message = "输出文件已从输出目录删除"
+                self._update_row(task)
 
     def _worker_finished(self) -> None:
         if self.active:
             self.active.deleteLater()
             self.active = None
+            self.activity_changed.emit()
         self._schedule()
 
     def shutdown(self) -> bool:

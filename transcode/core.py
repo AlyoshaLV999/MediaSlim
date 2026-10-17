@@ -650,6 +650,7 @@ def build_ffmpeg_command(
     if not (1 <= crf <= 51 if hardware else 0 <= crf <= 63):
         raise ValueError("NVENC CQ 应在 1–51 之间" if hardware else "CRF 应在 0–63 之间")
 
+    resolved_preset = resolve_encoder_preset(codec, preset, video_codec)
     command: list[str] = [
         "ffmpeg",
         "-y",
@@ -659,11 +660,14 @@ def build_ffmpeg_command(
         "-i", str(input_path),
         "-map", "0",
         "-c:v", video_codec,
-        "-preset", resolve_encoder_preset(codec, preset, video_codec),
+        "-preset", resolved_preset,
     ]
 
     if hardware:
         command += ["-rc", "vbr", "-cq", str(crf), "-b:v", "0"]
+        if resolved_preset == "p7":
+            # The slowest NVENC profile spends more GPU time on quality-focused rate control.
+            command += ["-tune", "hq", "-multipass", "fullres"]
     else:
         command += ["-crf", str(crf)]
 

@@ -13,7 +13,7 @@ from PySide6.QtCore import QThread, Qt, QTimer, Signal, QUrl, QSize
 from PySide6.QtGui import QCloseEvent, QDesktopServices, QIcon, QKeySequence, QPixmap, QResizeEvent, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QBoxLayout, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QGroupBox, QHBoxLayout,
-    QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
+    QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QToolButton,
     QScrollArea, QSpinBox, QStackedWidget, QTableWidget, QTableWidgetItem, QTextBrowser, QVBoxLayout,
     QWidget, QHeaderView, QAbstractItemView,
 )
@@ -64,7 +64,7 @@ from .core import (
 from .media_info import VideoInfo, media_badges, probe_media
 from .process import ProcessControl, transcode_video
 from .presets import METHOD_PRESETS
-from .guide import guide_markdown
+from .guide import REFERENCE_FFMPEG_VERSION, guide_markdown
 from .output_view import OutputPanel
 from .queue_outcome import QueueOutcomeWidget
 from .video_cell import VideoCellDelegate
@@ -234,7 +234,10 @@ class MainWindow(QMainWindow):
             settings = {}
             LOG.warning("Settings unavailable: %s", error)
             self.statusBar().showMessage(f"无法读取设置，使用默认值：{error}")
-        self.output_path.setText(str(settings.get("output_dir") or data_directory() / "output"))
+        self.output_path.setText(str(
+            settings.get("output_dir") or settings.get("audio_output_dir")
+            or data_directory() / "output"
+        ))
         self.codec.button(1 if settings.get("codec") == "av1" else 0).setChecked(True)
         saved_method = str(settings.get("method", "cpu-balanced"))
         self.method_buttons[saved_method if saved_method in METHOD_PRESETS else "cpu-balanced"].setChecked(True)
@@ -305,7 +308,7 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self._task_page())
         self.output_panel = OutputPanel()
         self.output_path = self.output_panel.output_path
-        self.output_panel.directory_changed.connect(self._save_settings)
+        self.output_panel.directory_changed.connect(self._apply_output_directory)
         self.output_panel.file_deleting.connect(self._release_comparison_file)
         self.output_panel.file_deleted.connect(self._output_deleted)
         self.output_panel.compare_requested.connect(self._open_comparison)
@@ -316,8 +319,11 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self.compare_panel)
         self.pages.addWidget(self._settings_page())
         self.pages.addWidget(self._guide_page())
-        self.audio_panel = AudioPanel()
+        self.audio_panel = AudioPanel(self.output_panel.directory)
         self.audio_panel.status_message.connect(self.statusBar().showMessage)
+        self.audio_panel.sources_changed.connect(self._sync_output_sources)
+        self.audio_panel.activity_changed.connect(self._sync_output_busy)
+        self.audio_panel.output_changed.connect(self.output_panel.schedule_refresh)
         self.pages.addWidget(self.audio_panel)
         escape = QShortcut(QKeySequence("Escape"), self)
         escape.activated.connect(self._leave_compare_fullscreen)
@@ -342,16 +348,17 @@ class MainWindow(QMainWindow):
                         border-radius: 6px; margin-top: 11px; padding-top: 7px;
                         font-weight: 600; }
             QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 5px; }
-            QPushButton { min-height: 28px; padding: 2px 9px; background: #fff;
+            QPushButton, QToolButton { min-height: 28px; padding: 2px 9px; background: #fff;
                           border: 1px solid #8291a3; border-radius: 5px; }
-            QPushButton:hover { background: #e4edf8; }
-            QPushButton:pressed { background: #c8dcf3; }
+            QToolButton { min-height: 0px; padding: 0; }
+            QPushButton:hover, QToolButton:hover { background: #e4edf8; }
+            QPushButton:pressed, QToolButton:pressed { background: #c8dcf3; }
             QPushButton:checked { color: #fff; background: #20549a; border-color: #20549a; }
-            QPushButton:disabled { color: #526070; background: #e6e9ed; border-color: #a2aab3; }
+            QPushButton:disabled, QToolButton:disabled { color: #526070; background: #e6e9ed; border-color: #a2aab3; }
             QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTableWidget, QTextBrowser {
                 background: #fff; color: #17212d; border: 1px solid #8291a3; border-radius: 4px;
             }
-            QPushButton:focus, QLineEdit:focus, QComboBox:focus, QSpinBox:focus,
+            QPushButton:focus, QToolButton:focus, QLineEdit:focus, QComboBox:focus, QSpinBox:focus,
             QDoubleSpinBox:focus, QTableWidget:focus { border: 2px solid #20549a; }
             QTableWidget { gridline-color: #a8abb0; }
         """)
@@ -437,8 +444,27 @@ class MainWindow(QMainWindow):
         self.crf = QSpinBox()
         self.crf.setRange(0, 63)
         self.crf.setValue(DEFAULT_CRF)
-        self.crf.setFixedWidth(70)
+        self.crf.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        self.crf.setFixedSize(48, 40)
+        self.crf.setAlignment(Qt.AlignmentFlag.AlignCenter)
         quality_row.addWidget(self.crf)
+        quality_steps = QVBoxLayout()
+        quality_steps.setSpacing(0)
+        for attribute, arrow, hint, action in (
+            ("quality_up", Qt.ArrowType.UpArrow, "增加 CRF/CQ 数值", self.crf.stepUp),
+            ("quality_down", Qt.ArrowType.DownArrow, "降低 CRF/CQ 数值", self.crf.stepDown),
+        ):
+            button = QToolButton()
+            button.setArrowType(arrow)
+            button.setFixedSize(26, 20)
+            button.setToolTip(hint)
+            button.setAccessibleName(hint)
+            button.clicked.connect(action)
+            setattr(self, attribute, button)
+            quality_steps.addWidget(button)
+        quality_row.addLayout(quality_steps)
+        self.crf.valueChanged.connect(self._update_quality_buttons)
+        self._update_quality_buttons()
         quality_row.addSpacing(10)
         quality_row.addWidget(QLabel("编码速度"))
         self.speed_preset = QComboBox()
@@ -542,19 +568,21 @@ class MainWindow(QMainWindow):
         controls_scroll.setWidget(controls)
         layout.addWidget(controls_scroll)
         self.profile.currentIndexChanged.connect(self._apply_profile)
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["视频", "状态", "进度 / 结果位置", ""])
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["序号", "视频", "状态", "进度 / 结果位置", ""])
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(1, 94)
-        self.table.setColumnWidth(3, 48)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(0, 52)
+        self.table.setColumnWidth(2, 94)
+        self.table.setColumnWidth(4, 48)
         self.table.setIconSize(QSize(96, 54))
-        self.table.setItemDelegateForColumn(0, VideoCellDelegate(self.table))
+        self.table.setItemDelegateForColumn(1, VideoCellDelegate(self.table))
         self.table.itemSelectionChanged.connect(self._refresh_actions)
         self.table.itemSelectionChanged.connect(self._refresh_advice)
         for signal in (
@@ -598,6 +626,9 @@ class MainWindow(QMainWindow):
         hint = QLabel("输出目录可在“输出”页修改。新加入的任务使用当前目录与编码选项；已有任务保留加入时的设置。")
         hint.setWordWrap(True)
         layout.addWidget(hint)
+        version = QLabel(f"参考 FFmpeg 版本（用户提供）：{REFERENCE_FFMPEG_VERSION}\n实际可用编码器仍取决于运行时 FFmpeg 与显卡驱动。")
+        version.setWordWrap(True)
+        layout.addWidget(version)
         log_row = QHBoxLayout()
         open_log = QPushButton("打开运行日志")
         export = QPushButton("导出本次日志")
@@ -619,6 +650,13 @@ class MainWindow(QMainWindow):
         layout.addWidget(title)
         browser = QTextBrowser()
         browser.setOpenExternalLinks(True)
+        browser.document().setDefaultStyleSheet(
+            "h1 { color: #17212d; margin-bottom: 10px; } "
+            "h2 { color: #20549a; margin-top: 18px; margin-bottom: 7px; } "
+            "table { border: 1px solid #8996a6; margin: 8px 0; } "
+            "th, td { border: 1px solid #a8abb0; padding: 6px; } "
+            "p, li { margin-bottom: 6px; }"
+        )
         browser.setMarkdown(guide_markdown())
         layout.addWidget(browser)
         return page
@@ -632,6 +670,7 @@ class MainWindow(QMainWindow):
                 task.result["message"] = "输出文件已从输出目录删除"
                 task.status = "输出已删除"
                 self._update_row(task)
+        self.audio_panel.output_deleted(path)
         self._refresh_comparison_pairs()
 
     def _release_comparison_file(self, path: Path) -> None:
@@ -697,8 +736,13 @@ class MainWindow(QMainWindow):
         self.quality_label.setText("质量 CQ" if method.hardware else "质量 CRF")
         self.crf.setRange(1 if method.hardware else 0, 51 if method.hardware else 63)
         self.crf.setValue(method.quality(self._codec_name()))
+        self._update_quality_buttons()
         self.crf.setToolTip("数值越低通常越清晰、体积越大；CQ 与 CRF 不可直接比较")
         self.speed_preset.setCurrentText(method.speed)
+
+    def _update_quality_buttons(self, *_args: object) -> None:
+        self.quality_up.setEnabled(self.crf.value() < self.crf.maximum())
+        self.quality_down.setEnabled(self.crf.value() > self.crf.minimum())
 
     def _restore_quality(self, value: object) -> None:
         """Restore a saved CRF/CQ only when it fits the selected encoder's scale."""
@@ -805,6 +849,18 @@ class MainWindow(QMainWindow):
     def _output_dir(self) -> Path:
         return self.output_panel.directory()
 
+    def _apply_output_directory(self) -> None:
+        if self._save_settings():
+            self.statusBar().showMessage("输出目录已应用；新加入的音频和视频任务将使用此目录")
+
+    def _sync_output_sources(self) -> None:
+        """Protect source files from both queues in the shared output browser."""
+        self.output_panel.set_sources(self.task_ids | self.audio_panel.task_ids)
+
+    def _sync_output_busy(self) -> None:
+        """Block output deletion while either queue owns a running process."""
+        self.output_panel.set_busy(self.active is not None or self.audio_panel.active is not None)
+
     def _read_conversion_settings(self) -> ConversionSettings:
         """Validate user input before any task is added to the queue."""
         codec = self._codec_name()
@@ -833,11 +889,14 @@ class MainWindow(QMainWindow):
             options.auto_archive, options.preserve_source, media=info,
         )
         self.task_ids.add(path)
-        self.output_panel.set_sources(self.task_ids)
+        self._sync_output_sources()
         self.tasks.append(task)
         row = self.table.rowCount()
         self.table.insertRow(row)
         self.table.setRowHeight(row, 104)
+        number = QTableWidgetItem(str(row + 1))
+        number.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.table.setItem(row, 0, number)
         title = QTableWidgetItem(path.name)
         tags = media_badges(info)
         title.setData(Qt.ItemDataRole.UserRole, tags)
@@ -846,10 +905,10 @@ class MainWindow(QMainWindow):
             pixmap = QPixmap()
             if pixmap.loadFromData(image):
                 title.setIcon(QIcon(pixmap))
-        self.table.setItem(row, 0, title)
-        for column in (1,):
+        self.table.setItem(row, 1, title)
+        for column in (2,):
             self.table.setItem(row, column, QTableWidgetItem())
-        self.table.setCellWidget(row, 2, QueueOutcomeWidget())
+        self.table.setCellWidget(row, 3, QueueOutcomeWidget())
         remove_button = QPushButton("×")
         remove_button.setAccessibleName(f"移除 {path.name}")
         remove_button.setToolTip("移除此视频条目")
@@ -863,7 +922,7 @@ class MainWindow(QMainWindow):
         remove_layout = QHBoxLayout(remove_cell)
         remove_layout.setContentsMargins(2, 2, 2, 2)
         remove_layout.addWidget(remove_button, 0, Qt.AlignmentFlag.AlignCenter)
-        self.table.setCellWidget(row, 3, remove_cell)
+        self.table.setCellWidget(row, 4, remove_cell)
         self._update_row(task)
         if self.skip_matching_codec and self._can_skip_codec(task):
             self._skip_matching_tasks([task])
@@ -885,10 +944,12 @@ class MainWindow(QMainWindow):
         try:
             self.tasks.pop(row)
             self.table.removeRow(row)
+            for following in range(row, self.table.rowCount()):
+                self.table.item(following, 0).setText(str(following + 1))
         finally:
             self.table.blockSignals(False)
         self.task_ids.discard(task.source)
-        self.output_panel.set_sources(self.task_ids)
+        self._sync_output_sources()
         if task.source in (self.compare_panel.source_path, self.compare_panel.output_path):
             self.compare_panel.clear()
             self.compare_panel.status.setText("队列视频已移除，对比播放已关闭。")
@@ -932,9 +993,9 @@ class MainWindow(QMainWindow):
 
     def _update_row(self, task: Task) -> None:
         row = self.tasks.index(task)
-        self.table.item(row, 1).setText(task.status)
-        self.table.item(row, 1).setToolTip(task.result.get("message", "") if task.result else task.status)
-        outcome = self.table.cellWidget(row, 2)
+        self.table.item(row, 2).setText(task.status)
+        self.table.item(row, 2).setToolTip(task.result.get("message", "") if task.result else task.status)
+        outcome = self.table.cellWidget(row, 3)
         assert isinstance(outcome, QueueOutcomeWidget)
         if task.result:
             output = task.result.get("archived_to") or task.result.get("output")
@@ -1062,7 +1123,7 @@ class MainWindow(QMainWindow):
             self.compare_panel.clear()
             self.compare_panel.status.setText("此视频已开始新任务，对比播放已关闭。")
         self.active = worker
-        self.output_panel.set_busy(True)
+        self._sync_output_busy()
         worker.progress_changed.connect(self._progress)
         worker.state_changed.connect(self._state)
         worker.result_ready.connect(self._result)
@@ -1109,7 +1170,7 @@ class MainWindow(QMainWindow):
         assert self.active is not None
         self.active.deleteLater()
         self.active = None
-        self.output_panel.set_busy(False)
+        self._sync_output_busy()
         self._refresh_actions()
         QTimer.singleShot(0, self._schedule_next)
 
@@ -1148,7 +1209,7 @@ class MainWindow(QMainWindow):
             return
         self.statusBar().showMessage(f"日志已导出：{path}")
 
-    def _save_settings(self) -> None:
+    def _save_settings(self) -> bool:
         try:
             save_settings({
                 "output_dir": self.output_path.text().strip(),
@@ -1164,9 +1225,11 @@ class MainWindow(QMainWindow):
                 "skip_matching_codec": self.skip_matching_codec,
                 **self.audio_panel.settings(),
             })
+            return True
         except OSError as error:
             LOG.exception("Cannot save settings")
             self.statusBar().showMessage(f"设置保存失败：{error}")
+            return False
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         """Place advice under the controls when the work area is narrow."""
