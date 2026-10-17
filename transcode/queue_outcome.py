@@ -1,6 +1,7 @@
 """Compact queue progress and completed-result presentation."""
 
 import math
+import time
 from pathlib import Path
 from typing import Protocol
 
@@ -84,6 +85,7 @@ class QueueOutcomeWidget(QStackedWidget):
         self.primary.setStyleSheet("font-weight: 600; color: #17212d;")
         self.secondary = ElidedLabel()
         self.secondary.setStyleSheet("color: #34465a;")
+        self._last_secondary_update = 0.0
         progress_layout.addWidget(self.progress_bar)
         progress_layout.addWidget(self.primary)
         progress_layout.addWidget(self.secondary)
@@ -117,12 +119,17 @@ class QueueOutcomeWidget(QStackedWidget):
 
     def show_progress(self, task: ProgressData) -> None:
         """Show progress and two stable lines; retain complete metrics in tooltips."""
-        self.progress_bar.setValue(max(0, min(task.progress, 100)))
+        progress = max(0, min(task.progress, 100))
+        if self.progress_bar.value() != progress:
+            self.progress_bar.setValue(progress)
         elapsed = task.elapsed_seconds
         if not math.isfinite(elapsed) or elapsed <= 0:
             self.primary.set_full_text("等待转码进度…")
-            self.secondary.set_full_text("")
-            self.secondary.hide()
+            if self.secondary.full_text:
+                self.secondary.set_full_text("")
+            if not self.secondary.isHidden():
+                self.secondary.hide()
+            self._last_secondary_update = 0.0
         else:
             speed = (f"{task.encode_speed:.2f}×" if math.isfinite(task.encode_speed)
                      and task.encode_speed > 0 else "计算中")
@@ -138,15 +145,19 @@ class QueueOutcomeWidget(QStackedWidget):
                     projection = bitrate * duration / 8
                     if math.isfinite(projection):
                         summary += f"  ·  按当前速率外推 {format_media_size(projection)}"
-                self.secondary.set_full_text(summary)
-                self.secondary.setToolTip(
-                    summary + "。当前均码由已生成文件大小和已转码时长计算；外推会随画面复杂度变化。"
-                )
-                self.secondary.show()
-            else:
-                self.secondary.set_full_text("")
-                self.secondary.hide()
-        self.setCurrentIndex(0)
+                now = time.monotonic()
+                if (summary != self.secondary.full_text
+                        and (not self.secondary.full_text
+                             or now - self._last_secondary_update >= 0.75)):
+                    self.secondary.set_full_text(summary)
+                    self.secondary.setToolTip(
+                        summary + "。当前均码由已生成文件大小和已转码时长计算；外推会随画面复杂度变化。"
+                    )
+                    self._last_secondary_update = now
+                if self.secondary.isHidden():
+                    self.secondary.show()
+        if self.currentIndex() != 0:
+            self.setCurrentIndex(0)
 
     @staticmethod
     def _remaining(seconds: float | None) -> str:
