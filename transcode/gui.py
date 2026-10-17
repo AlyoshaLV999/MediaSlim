@@ -10,7 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from PySide6.QtCore import QThread, Qt, QTimer, Signal, QUrl, QSize
-from PySide6.QtGui import QCloseEvent, QDesktopServices, QIcon, QPixmap
+from PySide6.QtGui import QCloseEvent, QDesktopServices, QIcon, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QGroupBox, QHBoxLayout,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton,
@@ -19,14 +19,52 @@ from PySide6.QtWidgets import (
 )
 
 from .archive import archive_transcoded_videos
+try:
+    from .compare_view import ComparePanel
+    COMPARE_AVAILABLE = True
+except ImportError as error:
+    if error.name not in {"PySide6.QtMultimedia", "PySide6.QtMultimediaWidgets"}:
+        raise
+    COMPARE_AVAILABLE = False
+
+    class ComparePanel(QWidget):
+        """Keep the existing queue usable when optional Qt Multimedia is absent."""
+
+        fullscreen_requested = Signal()
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.source_path: Path | None = None
+            self.output_path: Path | None = None
+            self.status = QLabel("视频对比需要完整的 PySide6 QtMultimedia 组件。")
+            self.status.setWordWrap(True)
+            self.fullscreen_button = QPushButton("全屏不可用")
+            self.fullscreen_button.setEnabled(False)
+            layout = QVBoxLayout(self)
+            layout.addWidget(self.status)
+            layout.addStretch()
+
+        def load_pair(self, source: Path, output: Path, fps: float | None = None) -> None:
+            self.status.setText("视频对比需要完整的 PySide6 QtMultimedia 组件。")
+
+        def pause(self) -> None:
+            pass
+
+        def clear(self) -> None:
+            pass
+
+        def shutdown(self) -> None:
+            pass
 from .core import (
     DEFAULT_CRF, DEFAULT_PRESET, VIDEO_PROFILES, collect_videos,
-    ensure_tools, parse_bitrate, resolve_encoder_preset,
+    ensure_tools, is_target_codec, parse_bitrate, resolve_encoder_preset,
 )
+from .media_info import VideoInfo, media_badges, probe_media
 from .process import ProcessControl, transcode_video
 from .presets import METHOD_PRESETS
 from .guide import guide_markdown
 from .output_view import OutputPanel
+from .video_cell import VideoCellDelegate
 from .settings import data_directory, export_log, load_settings, save_settings, setup_logging
 
 LOG = logging.getLogger(__name__)
@@ -48,6 +86,7 @@ class Task:
     output_dir: Path
     auto_archive: bool
     preserve_source: bool
+    media: VideoInfo = VideoInfo()
     ready: bool = False
     status: str = "待开始"
     progress: int = 0
@@ -72,7 +111,7 @@ class ConversionSettings:
 class ImportThread(QThread):
     """Discover videos and decode preview frames without blocking Qt's event loop."""
 
-    item_found = Signal(str, bytes)
+    item_found = Signal(str, bytes, object)
     error = Signal(str)
     count_found = Signal(int)
 
@@ -90,6 +129,9 @@ class ImportThread(QThread):
             for video in videos:
                 if self.isInterruptionRequested():
                     break
+                info = probe_media(video)
+                if self.isInterruptionRequested():
+                    break
                 image = b""
                 try:
                     result = subprocess.run([
@@ -101,7 +143,7 @@ class ImportThread(QThread):
                         image = result.stdout
                 except (OSError, subprocess.TimeoutExpired):
                     pass  # The item remains usable without a preview.
-                self.item_found.emit(str(video), image)
+                self.item_found.emit(str(video), image, info)
         except (OSError, ValueError) as error:
             self.error.emit(f"扫描失败：{error}")
             LOG.exception("Import failed: %s", self.path)
@@ -164,6 +206,8 @@ class MainWindow(QMainWindow):
         self.active: TaskThread | None = None
         self.importer: ImportThread | None = None
         self.import_settings: ConversionSettings | None = None
+        self.compare_fullscreen = False
+        self.was_maximized = False
         self.setWindowTitle("视频转码")
         self.resize(1120, 690)
         self.setMinimumSize(780, 500)
@@ -211,43 +255,58 @@ class MainWindow(QMainWindow):
         nav.addWidget(brand)
         tasks_button = QPushButton("任务队列")
         output_button = QPushButton("输出")
+        compare_button = QPushButton("视频对比")
         settings_button = QPushButton("设置与日志")
         guide_button = QPushButton("参数指南")
         tasks_button.setCheckable(True)
         output_button.setCheckable(True)
+        compare_button.setCheckable(True)
         settings_button.setCheckable(True)
         guide_button.setCheckable(True)
         tasks_button.setChecked(True)
         tasks_button.clicked.connect(lambda: self.pages.setCurrentIndex(0))
         output_button.clicked.connect(lambda: self.pages.setCurrentIndex(1))
-        settings_button.clicked.connect(lambda: self.pages.setCurrentIndex(2))
-        guide_button.clicked.connect(lambda: self.pages.setCurrentIndex(3))
+        compare_button.clicked.connect(lambda: self.pages.setCurrentIndex(2))
+        settings_button.clicked.connect(lambda: self.pages.setCurrentIndex(3))
+        guide_button.clicked.connect(lambda: self.pages.setCurrentIndex(4))
         nav.addWidget(tasks_button)
         nav.addWidget(output_button)
+        nav.addWidget(compare_button)
         nav.addWidget(guide_button)
         nav.addStretch()
         nav.addWidget(settings_button)
         nav_host = QWidget()
         nav_host.setFixedWidth(128)
         nav_host.setLayout(nav)
+        self.nav_host = nav_host
         outer.addWidget(nav_host)
         self.pages = QStackedWidget()
         self.pages.addWidget(self._task_page())
         self.output_panel = OutputPanel()
         self.output_path = self.output_panel.output_path
         self.output_panel.directory_changed.connect(self._save_settings)
+        self.output_panel.file_deleting.connect(self._release_comparison_file)
         self.output_panel.file_deleted.connect(self._output_deleted)
+        self.output_panel.compare_requested.connect(self._open_comparison)
         self.output_panel.status_message.connect(self.statusBar().showMessage)
         self.pages.addWidget(self.output_panel)
+        self.compare_panel = ComparePanel()
+        self.compare_panel.fullscreen_requested.connect(self._toggle_compare_fullscreen)
+        self.pages.addWidget(self.compare_panel)
         self.pages.addWidget(self._settings_page())
         self.pages.addWidget(self._guide_page())
+        escape = QShortcut(QKeySequence("Escape"), self)
+        escape.activated.connect(self._leave_compare_fullscreen)
         def navigate(index: int) -> None:
             tasks_button.setChecked(index == 0)
             output_button.setChecked(index == 1)
-            settings_button.setChecked(index == 2)
-            guide_button.setChecked(index == 3)
+            compare_button.setChecked(index == 2)
+            settings_button.setChecked(index == 3)
+            guide_button.setChecked(index == 4)
             if index == 1:
                 self.output_panel.schedule_refresh()
+            if index != 2:
+                self.compare_panel.pause()
         self.pages.currentChanged.connect(navigate)
         outer.addWidget(self.pages, 1)
         self.setCentralWidget(host)
@@ -436,6 +495,7 @@ class MainWindow(QMainWindow):
         self.table.setColumnWidth(2, 94)
         self.table.setColumnWidth(3, 130)
         self.table.setIconSize(QSize(96, 54))
+        self.table.setItemDelegateForColumn(0, VideoCellDelegate(self.table))
         self.table.itemSelectionChanged.connect(self._refresh_actions)
         layout.addWidget(self.table, 1)
         actions = QHBoxLayout()
@@ -445,8 +505,10 @@ class MainWindow(QMainWindow):
         self.start_all = QPushButton("▶ 全部开始")
         self.pause_all = QPushButton("Ⅱ 全部暂停")
         self.archive_one = QPushButton("归档所选")
+        self.skip_matching = QPushButton("跳过同编码")
+        self.skip_matching.setToolTip("跳过所选待处理任务；未选择时检查全部待处理任务。只比较视频编码格式。")
         buttons = (self.start_one, self.pause_one, self.stop_one,
-                   self.start_all, self.pause_all, self.archive_one)
+                   self.start_all, self.pause_all, self.skip_matching, self.archive_one)
         for button in buttons:
             actions.addWidget(button)
         actions.addStretch()
@@ -456,6 +518,7 @@ class MainWindow(QMainWindow):
         self.start_all.clicked.connect(self._start_everything)
         self.pause_all.clicked.connect(self._pause_everything)
         self.archive_one.clicked.connect(self._archive_selected)
+        self.skip_matching.clicked.connect(self._skip_matching_codec)
         layout.addLayout(actions)
         return page
 
@@ -497,11 +560,63 @@ class MainWindow(QMainWindow):
     def _output_deleted(self, path: Path) -> None:
         """Keep queue results in sync when the output page removes a file."""
         for task in self.tasks:
-            if task.result and task.result.get("output") == path:
+            if task.result and path in (task.result.get("output"), task.result.get("archived_to")):
                 task.result["output"] = None
+                task.result["archived_to"] = None
                 task.result["message"] = "输出文件已从输出目录删除"
                 task.status = "输出已删除"
                 self._update_row(task)
+        self._refresh_comparison_pairs()
+
+    def _release_comparison_file(self, path: Path) -> None:
+        if self.compare_panel.output_path == path:
+            self.compare_panel.clear()
+            self.compare_panel.status.setText("对比文件已关闭，请重新选择一组视频。")
+
+    def _refresh_comparison_pairs(self) -> None:
+        pairs: dict[Path, Path] = {}
+        for task in self.tasks:
+            output = None
+            if task.result:
+                candidates = (task.result.get("output"), task.result.get("archived_to"))
+                output = next((path for path in candidates if isinstance(path, Path) and path.is_file()), None)
+            if (isinstance(output, Path) and output.is_file() and task.source.is_file()
+                    and output != task.source):
+                pairs[output] = task.source
+        self.output_panel.set_pairs(pairs if COMPARE_AVAILABLE else {})
+
+    def _open_comparison(self, source: Path, output: Path) -> None:
+        task = next((item for item in self.tasks if item.source == source and
+                     item.result and output in (item.result.get("output"),
+                                                item.result.get("archived_to"))), None)
+        if not task or not source.is_file() or not output.is_file():
+            self.statusBar().showMessage("原视频或转换后视频已不存在，请刷新输出页")
+            self._refresh_comparison_pairs()
+            return
+        self.compare_panel.load_pair(source, output, task.media.fps)
+        self.pages.setCurrentIndex(2)
+
+    def _toggle_compare_fullscreen(self) -> None:
+        if not self.compare_fullscreen:
+            self.was_maximized = self.isMaximized()
+            self.compare_fullscreen = True
+            self.nav_host.hide()
+            self.statusBar().hide()
+            self.showFullScreen()
+            self.compare_panel.fullscreen_button.setText("退出全屏")
+        else:
+            self.compare_fullscreen = False
+            if self.was_maximized:
+                self.showMaximized()
+            else:
+                self.showNormal()
+            self.nav_host.show()
+            self.statusBar().show()
+            self.compare_panel.fullscreen_button.setText("⛶ 全屏")
+
+    def _leave_compare_fullscreen(self) -> None:
+        if self.compare_fullscreen:
+            self._toggle_compare_fullscreen()
 
     def _codec_name(self) -> str:
         return "av1" if self.codec.checkedId() == 1 else "h265"
@@ -623,7 +738,7 @@ class MainWindow(QMainWindow):
             self.preserve_source.isChecked(),
         )
 
-    def _add_task(self, name: str, image: bytes) -> None:
+    def _add_task(self, name: str, image: bytes, info: VideoInfo) -> None:
         path = Path(name).resolve()
         if path in self.task_ids:
             return
@@ -632,16 +747,18 @@ class MainWindow(QMainWindow):
         task = Task(
             uuid4().hex, path, options.codec, options.encoder, options.crf, options.preset,
             options.fps, options.max_bitrate, options.output_dir,
-            options.auto_archive, options.preserve_source,
+            options.auto_archive, options.preserve_source, media=info,
         )
         self.task_ids.add(path)
         self.output_panel.set_sources(self.task_ids)
         self.tasks.append(task)
         row = self.table.rowCount()
         self.table.insertRow(row)
-        self.table.setRowHeight(row, 62)
+        self.table.setRowHeight(row, 120)
         title = QTableWidgetItem(path.name)
-        title.setToolTip(str(path))
+        tags = media_badges(info)
+        title.setData(Qt.ItemDataRole.UserRole, tags)
+        title.setToolTip("\n".join([str(path), *(text for text, _ in tags)]))
         if image:
             pixmap = QPixmap()
             if pixmap.loadFromData(image):
@@ -693,6 +810,31 @@ class MainWindow(QMainWindow):
         self.archive_one.setEnabled(bool(selected) and not self.active and all(
             t.status == "已完成" and t.result and t.result.get("output") for t in selected
         ))
+        candidates = selected if selected else self.tasks
+        self.skip_matching.setEnabled(any(self._can_skip_codec(task) for task in candidates))
+
+    def _can_skip_codec(self, task: Task) -> bool:
+        return (task.status in {"待开始", "正在排队", "已暂停"} and
+                (self.active is None or self.active.task is not task) and
+                is_target_codec(task.media.codec, task.codec))
+
+    def _skip_matching_codec(self) -> None:
+        """Mark only idle same-codec tasks skipped; never interrupt active work."""
+        selected = self._selected()
+        candidates = selected if selected else self.tasks
+        skipped = 0
+        for task in candidates:
+            if self._can_skip_codec(task):
+                task.ready = False
+                task.status = "已跳过"
+                task.result = {
+                    "status": "skipped", "input": task.source, "output": None,
+                    "message": f"源编码 {task.media.codec} 与目标编码相同，按队列操作跳过",
+                }
+                self._update_row(task)
+                skipped += 1
+        self.statusBar().showMessage(f"已跳过 {skipped} 个与目标编码相同的待处理任务")
+        self._schedule()
 
     def _start_selected(self) -> None:
         for task in self._selected():
@@ -715,6 +857,7 @@ class MainWindow(QMainWindow):
             task.progress = 0
             task.ready = True
             task.status = "正在排队"
+            self._refresh_comparison_pairs()
         self._update_row(task)
 
     def _pause_selected(self) -> None:
@@ -757,6 +900,9 @@ class MainWindow(QMainWindow):
         self._launch(TaskThread(task))
 
     def _launch(self, worker: TaskThread) -> None:
+        if worker.task.source in (self.compare_panel.source_path, self.compare_panel.output_path):
+            self.compare_panel.clear()
+            self.compare_panel.status.setText("此视频已开始新任务，对比播放已关闭。")
         self.active = worker
         self.output_panel.set_busy(True)
         worker.progress_changed.connect(self._progress)
@@ -792,6 +938,7 @@ class MainWindow(QMainWindow):
             task.progress = 100
         self._update_row(task)
         self.statusBar().showMessage(f"{task.source.name}：{task.status} — {result.get('message', '')}")
+        self._refresh_comparison_pairs()
         self.output_panel.schedule_refresh()
 
     def _worker_ended(self) -> None:
@@ -876,6 +1023,7 @@ class MainWindow(QMainWindow):
             event.ignore()
             self.statusBar().showMessage("正在等待输出目录读取结束，请稍后重试退出")
             return
+        self.compare_panel.shutdown()
         self._save_settings()
         super().closeEvent(event)
 
@@ -891,4 +1039,5 @@ def main() -> None:
     window = MainWindow(log_path)
     window.show()
     sys.exit(app.exec())
+
 

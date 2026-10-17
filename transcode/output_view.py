@@ -48,7 +48,9 @@ class OutputPanel(QWidget):
     """Own output browsing and deletion; notify the queue when a file is removed."""
 
     status_message = Signal(str)
+    file_deleting = Signal(object)
     file_deleted = Signal(object)
+    compare_requested = Signal(object, object)
     directory_changed = Signal()
 
     def __init__(self) -> None:
@@ -57,6 +59,7 @@ class OutputPanel(QWidget):
         self.scan_dirty = False
         self.busy = False
         self.source_paths: set[Path] = set()
+        self.pairs: dict[Path, Path] = {}
         layout = QVBoxLayout(self)
         layout.setSpacing(8)
         title = QLabel("输出")
@@ -76,13 +79,14 @@ class OutputPanel(QWidget):
         layout.addLayout(path_row)
         self.hint = QLabel("当前目录的视频文件")
         layout.addWidget(self.hint)
-        self.table = QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels(["视频", "大小", "操作"])
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["视频", "大小", "对比", "操作"])
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.table.setColumnWidth(1, 110)
         self.table.setColumnWidth(2, 86)
+        self.table.setColumnWidth(3, 86)
         layout.addWidget(self.table, 1)
         self.refresh_timer = QTimer(self)
         self.refresh_timer.setSingleShot(True)
@@ -141,11 +145,23 @@ class OutputPanel(QWidget):
             title.setToolTip(str(path))
             self.table.setItem(row, 0, title)
             self.table.setItem(row, 1, QTableWidgetItem(format_size(size)))
+            source = self.pairs.get(path)
+            if source and source.is_file() and path.is_file():
+                compare = QPushButton("对比")
+                compare.setToolTip(f"并排播放原视频 {source.name} 与 {path.name}")
+                compare.setEnabled(not self.busy)
+                compare.clicked.connect(
+                    lambda _checked=False, original=source, result=path:
+                    self.compare_requested.emit(original, result)
+                )
+                self.table.setCellWidget(row, 2, compare)
+            else:
+                self.table.removeCellWidget(row, 2)
             delete = QPushButton("删除")
             delete.setToolTip(f"永久删除：{path.name}")
             delete.setEnabled(not self.busy and path.resolve() not in self.source_paths)
             delete.clicked.connect(lambda _checked=False, file=path: self._delete(file))
-            self.table.setCellWidget(row, 2, delete)
+            self.table.setCellWidget(row, 3, delete)
         self.hint.setText(f"当前目录的视频文件：{len(items)} 个（不包含子目录）")
 
     def _scan_error(self, worker: OutputScanThread, message: str) -> None:
@@ -174,6 +190,11 @@ class OutputPanel(QWidget):
         self.source_paths = paths.copy()
         self._update_buttons()
 
+    def set_pairs(self, pairs: dict[Path, Path]) -> None:
+        """Expose only exact completed source/output associations for comparison."""
+        self.pairs = pairs.copy()
+        self.schedule_refresh()
+
     def _update_buttons(self) -> None:
         try:
             root = self.directory()
@@ -181,11 +202,14 @@ class OutputPanel(QWidget):
             root = None
         for row in range(self.table.rowCount()):
             title = self.table.item(row, 0)
-            button = self.table.cellWidget(row, 2)
+            button = self.table.cellWidget(row, 3)
             if title and isinstance(button, QPushButton):
                 path = root / title.text() if root else None
                 button.setEnabled(path is not None and not self.busy and
                                   path.resolve() not in self.source_paths)
+            compare = self.table.cellWidget(row, 2)
+            if isinstance(compare, QPushButton):
+                compare.setEnabled(not self.busy)
 
     def _delete(self, path: Path) -> None:
         """Confirm permanent removal and recheck path identity before unlinking."""
@@ -212,6 +236,7 @@ class OutputPanel(QWidget):
             QMessageBox.StandardButton.No,
         ) != QMessageBox.StandardButton.Yes:
             return
+        self.file_deleting.emit(path)
         try:
             if (self.busy or path.is_symlink() or
                     path.resolve(strict=True).parent != self.directory() or
@@ -232,3 +257,4 @@ class OutputPanel(QWidget):
             self.scanner.requestInterruption()
             return self.scanner.wait(10000)
         return True
+
