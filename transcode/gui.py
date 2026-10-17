@@ -208,6 +208,7 @@ class MainWindow(QMainWindow):
         self.import_settings: ConversionSettings | None = None
         self.compare_fullscreen = False
         self.was_maximized = False
+        self.skip_matching_codec = False
         self.setWindowTitle("视频转码")
         self.resize(1120, 690)
         self.setMinimumSize(780, 500)
@@ -239,6 +240,7 @@ class MainWindow(QMainWindow):
         self._set_bitrate(str(settings.get("max_bitrate") or ""))
         self.auto_archive.setChecked(bool(settings.get("auto_archive", False)))
         self.preserve_source.setChecked(bool(settings.get("preserve_source", True)))
+        self.skip_matching.setChecked(bool(settings.get("skip_matching_codec", False)))
         self._refresh_actions()
 
     def _build_ui(self) -> None:
@@ -341,12 +343,13 @@ class MainWindow(QMainWindow):
         self.add_folder = QPushButton("＋ 添加目录")
         self.recursive = QCheckBox("包括子目录")
         self.skip_matching = QPushButton("跳过同编码")
+        self.skip_matching.setCheckable(True)
         self.skip_matching.setToolTip(
-            "开始转换前跳过所选的同编码待处理任务；未选择时检查全部待处理任务。"
+            "启用后自动跳过源视频与目标编码相同的任务；关闭后正常转码。"
         )
         self.add_file.clicked.connect(self._choose_files)
         self.add_folder.clicked.connect(self._choose_folder)
-        self.skip_matching.clicked.connect(self._skip_matching_codec)
+        self.skip_matching.toggled.connect(self._set_skip_matching_codec)
         for widget in (self.add_file, self.add_folder, self.recursive, self.skip_matching):
             source_row.addWidget(widget)
         source_row.addStretch()
@@ -792,6 +795,8 @@ class MainWindow(QMainWindow):
         progress_result.addWidget(result)
         self.table.setCellWidget(row, 2, progress_result)
         self._update_row(task)
+        if self.skip_matching_codec and self._can_skip_codec(task):
+            self._skip_matching_tasks([task])
         self._refresh_actions()
 
     def _selected(self) -> list[Task]:
@@ -831,18 +836,21 @@ class MainWindow(QMainWindow):
         self.archive_one.setEnabled(bool(selected) and not self.active and all(
             t.status == "已完成" and t.result and t.result.get("output") for t in selected
         ))
-        candidates = selected if selected else self.tasks
-        self.skip_matching.setEnabled(any(self._can_skip_codec(task) for task in candidates))
+        self.skip_matching.setEnabled(True)
+
+    def _set_skip_matching_codec(self, enabled: bool) -> None:
+        self.skip_matching_codec = enabled
+        self._save_settings()
+        if enabled:
+            self._skip_matching_tasks(self._selected() or self.tasks)
 
     def _can_skip_codec(self, task: Task) -> bool:
         return (task.status in {"待开始", "正在排队", "已暂停"} and
                 (self.active is None or self.active.task is not task) and
                 is_target_codec(task.media.codec, task.codec))
 
-    def _skip_matching_codec(self) -> None:
+    def _skip_matching_tasks(self, candidates: list[Task]) -> int:
         """Mark only idle same-codec tasks skipped; never interrupt active work."""
-        selected = self._selected()
-        candidates = selected if selected else self.tasks
         skipped = 0
         for task in candidates:
             if self._can_skip_codec(task):
@@ -854,8 +862,10 @@ class MainWindow(QMainWindow):
                 }
                 self._update_row(task)
                 skipped += 1
-        self.statusBar().showMessage(f"已跳过 {skipped} 个与目标编码相同的待处理任务")
-        self._schedule()
+        if skipped:
+            self.statusBar().showMessage(f"已跳过 {skipped} 个与目标编码相同的待处理任务")
+            self._schedule()
+        return skipped
 
     def _start_selected(self) -> None:
         for task in self._selected():
@@ -869,6 +879,9 @@ class MainWindow(QMainWindow):
 
     def _queue_or_resume(self, task: Task) -> None:
         if task.status not in {"待开始", "已暂停", "暂停中", "失败", "已停止"}:
+            return
+        if self.skip_matching_codec and self._can_skip_codec(task):
+            self._skip_matching_tasks([task])
             return
         if self.active and self.active.task is task:
             self.active.control.resume()
@@ -1018,6 +1031,7 @@ class MainWindow(QMainWindow):
                 "max_bitrate": self._selected_bitrate() or "",
                 "auto_archive": self.auto_archive.isChecked(),
                 "preserve_source": self.preserve_source.isChecked(),
+                "skip_matching_codec": self.skip_matching_codec,
             })
         except OSError as error:
             LOG.exception("Cannot save settings")
