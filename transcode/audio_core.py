@@ -211,6 +211,32 @@ def _source_identity(info: os.stat_result) -> tuple[int, int, int, int]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
+def _bounded_output_stem(stem: str, disambiguator: str, extension: str) -> str:
+    """Keep the source basename when possible while respecting filesystem limits."""
+    fixed = f"{disambiguator}{extension}"
+    if os.name == "nt":
+        remaining = 255 - len(fixed.encode("utf-16-le", errors="surrogatepass")) // 2
+        parts: list[str] = []
+        used = 0
+        for character in stem:
+            width = len(character.encode("utf-16-le", errors="surrogatepass")) // 2
+            if used + width > remaining:
+                break
+            parts.append(character)
+            used += width
+        return "".join(parts) or "audio"
+    remaining = 255 - len(os.fsencode(fixed))
+    parts: list[str] = []
+    used = 0
+    for character in stem:
+        width = len(os.fsencode(character))
+        if used + width > remaining:
+            break
+        parts.append(character)
+        used += width
+    return "".join(parts) or "audio"
+
+
 def archive_audio_output(source: Path, output: Path,
                          source_before: os.stat_result) -> tuple[str, Path | None, str]:
     """Keep only the smaller validated audio; never publish under the wrong suffix.
@@ -325,9 +351,10 @@ def transcode_audio(source: Path, options: AudioOptions, info: AudioInfo,
             raise RuntimeError("输出音频校验失败，未发布文件")
         if control and control.cancel_requested.is_set():
             raise UserCancelled("任务已停止")
-        for index in range(1, 10001):
-            suffix = "" if index == 1 else f"_{index}"
-            target = options.output_dir / f"{safe_stem}_audio{suffix}{fmt.extension}"
+        for index in range(10001):
+            suffix = "" if index == 0 else f"_{index}"
+            output_stem = _bounded_output_stem(source.stem, suffix, fmt.extension)
+            target = options.output_dir / f"{output_stem}{suffix}{fmt.extension}"
             try:
                 _publish_audio(temporary, target)
                 return target
