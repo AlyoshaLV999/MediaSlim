@@ -90,6 +90,9 @@ class Task:
     ready: bool = False
     status: str = "待开始"
     progress: int = 0
+    elapsed_seconds: float = 0.0
+    remaining_seconds: float | None = None
+    encode_speed: float = 0.0
     result: dict | None = None
 
 
@@ -152,7 +155,7 @@ class ImportThread(QThread):
 class TaskThread(QThread):
     """Run one transcoding or archiving operation and emit only Qt signals."""
 
-    progress_changed = Signal(str, int)
+    progress_changed = Signal(str, int, float, float, float)
     state_changed = Signal(str, str)
     result_ready = Signal(str, object)
 
@@ -176,8 +179,15 @@ class TaskThread(QThread):
                 result = transcode_video(
                     task.source, task.codec, task.crf, task.preset, task.fps,
                     task.max_bitrate, task.output_dir, "force", False, 0.03,
-                    progress_callback=lambda value: self.progress_changed.emit(
-                        task.identifier, -1 if value is None else int(value)
+                    progress_callback=lambda value, media_seconds, elapsed: self.progress_changed.emit(
+                        task.identifier,
+                        -1 if value is None else int(value),
+                        elapsed,
+                        max(0.0, media_seconds / elapsed),
+                        max(0.0, (task.media.duration_seconds - media_seconds)
+                            / (media_seconds / elapsed)) if media_seconds > 0 and
+                            task.media.duration_seconds and
+                            task.media.duration_seconds > media_seconds else -1.0,
                     ), control=self.control, encoder=task.encoder,
                 )
                 if (task.auto_archive and result["status"] in {"success", "low_saving"}
@@ -787,11 +797,19 @@ class MainWindow(QMainWindow):
         progress.setRange(0, 100)
         progress.setValue(0)
         progress.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        progress_info = QLabel()
+        progress_info.setAlignment(Qt.AlignmentFlag.AlignCenter)
         result = QLabel()
         result.setWordWrap(True)
         result.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         progress_result = QStackedWidget()
-        progress_result.addWidget(progress)
+        progress_widget = QWidget()
+        progress_layout = QVBoxLayout(progress_widget)
+        progress_layout.setContentsMargins(0, 0, 0, 0)
+        progress_layout.setSpacing(2)
+        progress_layout.addWidget(progress)
+        progress_layout.addWidget(progress_info)
+        progress_result.addWidget(progress_widget)
         progress_result.addWidget(result)
         self.table.setCellWidget(row, 2, progress_result)
         self._update_row(task)
@@ -810,8 +828,12 @@ class MainWindow(QMainWindow):
         assert isinstance(progress_result, QStackedWidget)
         progress = progress_result.widget(0)
         result_label = progress_result.widget(1)
-        assert isinstance(progress, QProgressBar) and isinstance(result_label, QLabel)
-        progress.setValue(task.progress)
+        assert isinstance(progress, QWidget) and isinstance(result_label, QLabel)
+        progress_bar = progress.findChild(QProgressBar)
+        progress_info = progress.findChild(QLabel)
+        assert progress_bar is not None and progress_info is not None
+        progress_bar.setValue(task.progress)
+        progress_info.setText(self._progress_details(task))
         if task.result:
             output = task.result.get("archived_to") or task.result.get("output")
             result_label.setText(str(output) if output else task.result.get("message", ""))
@@ -945,10 +967,29 @@ class MainWindow(QMainWindow):
         worker.finished.connect(self._worker_ended)
         worker.start()
 
-    def _progress(self, identifier: str, percent: int) -> None:
+    @staticmethod
+    def _format_duration(seconds: float) -> str:
+        total = max(0, int(seconds))
+        hours, remainder = divmod(total, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
+
+    def _progress_details(self, task: Task) -> str:
+        if task.elapsed_seconds <= 0:
+            return "" if task.status not in {"运行中", "已暂停", "暂停中"} else "速度计算中…"
+        remaining = "未知" if task.remaining_seconds is None else self._format_duration(task.remaining_seconds)
+        return (f"速度 {task.encode_speed:.2f}x　已用 {self._format_duration(task.elapsed_seconds)}"
+                f"　剩余 {remaining}")
+
+    def _progress(self, identifier: str, percent: int, elapsed: float,
+                  speed: float, remaining: float) -> None:
         task = next((item for item in self.tasks if item.identifier == identifier), None)
-        if task and percent >= 0:
-            task.progress = max(0, min(percent, 100))
+        if task:
+            if percent >= 0:
+                task.progress = max(0, min(percent, 100))
+            task.elapsed_seconds = elapsed
+            task.encode_speed = speed
+            task.remaining_seconds = remaining if remaining >= 0 else None
             self._update_row(task)
 
     def _state(self, identifier: str, state: str) -> None:

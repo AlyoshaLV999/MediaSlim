@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from .core import UserCancelled
 
 
-ProgressCallback = Callable[[float | None], None]
+ProgressCallback = Callable[[float | None, float, float], None]
 
 
 @dataclass
@@ -106,6 +106,9 @@ def run_ffmpeg_with_progress(
         except ImportError:
             pass
     last_time = 0.0
+    started_at = time.monotonic()
+    paused_seconds = 0.0
+    pause_started_at: float | None = None
     last_output_size = -1
     last_activity_at = time.monotonic()
     suspended = False
@@ -122,6 +125,12 @@ def run_ffmpeg_with_progress(
             if wants_pause != suspended:
                 _suspend_process(process, wants_pause)
                 suspended = wants_pause
+                now = time.monotonic()
+                if suspended:
+                    pause_started_at = now
+                elif pause_started_at is not None:
+                    paused_seconds += now - pause_started_at
+                    pause_started_at = None
                 last_activity_at = time.monotonic()
                 if control and control.state_callback:
                     control.state_callback("paused" if suspended else "running")
@@ -146,9 +155,12 @@ def run_ffmpeg_with_progress(
                         last_activity_at = time.monotonic()
                         if progress_callback:
                             progress_callback(min(100.0, current_time / duration * 100)
-                                              if duration and duration > 0 else None)
+                                              if duration and duration > 0 else None,
+                                              current_time,
+                                              max(0.001, time.monotonic() - started_at - paused_seconds))
                 elif line == "progress=end" and progress_callback:
-                    progress_callback(100.0)
+                    elapsed = max(0.001, time.monotonic() - started_at - paused_seconds)
+                    progress_callback(100.0, duration or last_time, elapsed)
             try:
                 output_size = output_path.stat().st_size
             except OSError:
