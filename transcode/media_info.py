@@ -106,7 +106,7 @@ def media_badges(info: VideoInfo) -> list[tuple[str, str]]:
         badges.append((f"{info.fps:g} fps", "#e3f4e7"))
     if info.bitrate_bps:
         prefix = "总 " if info.bitrate_is_total else ""
-        badges.append((f"源码率 {prefix}{info.bitrate_bps / 1_000_000:.2g} Mbps", "#fff0d5"))
+        badges.append((f"视频流码率 {prefix}{info.bitrate_bps / 1_000_000:.2g} Mbps", "#fff0d5"))
     if info.width and info.height:
         badges.append((f"{info.width}×{info.height}", "#f1e9fc"))
     if info.duration_seconds:
@@ -115,6 +115,9 @@ def media_badges(info: VideoInfo) -> list[tuple[str, str]]:
         hours, minutes = divmod(minutes, 60)
         duration = f"{hours:d}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes:d}:{seconds:02d}"
         badges.append((f"{duration}", "#e9edf2"))
+        if info.size_bytes:
+            source_average_bitrate = info.size_bytes * 8 / info.duration_seconds
+            badges.append((f"源平均码率 {source_average_bitrate / 1_000_000:.2g} Mbps", "#fff0d5"))
     if info.codec:
         badges.append((f"{info.codec.upper()}", "#e5f3f1"))
     return badges

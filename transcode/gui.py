@@ -801,6 +801,7 @@ class MainWindow(QMainWindow):
         progress.setAlignment(Qt.AlignmentFlag.AlignCenter)
         progress_info = QLabel()
         progress_info.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        progress_info.setWordWrap(True)
         result = QLabel()
         result.setWordWrap(True)
         result.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -835,7 +836,7 @@ class MainWindow(QMainWindow):
         progress_info = progress.findChild(QLabel)
         assert progress_bar is not None and progress_info is not None
         progress_bar.setValue(task.progress)
-        progress_info.setText(self._progress_details(task))
+        self._update_progress_tags(task, progress_info)
         if task.result:
             output = task.result.get("archived_to") or task.result.get("output")
             result_label.setText(str(output) if output else task.result.get("message", ""))
@@ -976,15 +977,59 @@ class MainWindow(QMainWindow):
         minutes, seconds = divmod(remainder, 60)
         return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
 
-    def _progress_details(self, task: Task) -> str:
+    @staticmethod
+    def _format_size(size_bytes: float) -> str:
+        value = max(0.0, size_bytes)
+        unit = "B"
+        for candidate in ("KB", "MB", "GB", "TB"):
+            if value < 1024:
+                break
+            value /= 1024
+            unit = candidate
+        return f"{value:.1f} {unit}"
+
+    @staticmethod
+    def _format_bitrate(bitrate: float) -> str:
+        if bitrate >= 1_000_000:
+            return f"{bitrate / 1_000_000:.2f} Mbps"
+        return f"{bitrate / 1_000:.0f} kbps"
+
+    def _update_progress_tags(self, task: Task, label: QLabel) -> None:
         if task.elapsed_seconds <= 0:
-            return "" if task.status not in {"运行中", "已暂停", "暂停中"} else "速度计算中…"
-        remaining = "未知" if task.remaining_seconds is None else self._format_duration(task.remaining_seconds)
-        output_rate = (f"{task.output_bitrate_bps / 1_000_000:.2f} Mbps"
-                       if task.output_bitrate_bps >= 1_000_000 else
-                       f"{task.output_bitrate_bps / 1_000:.0f} kbps")
-        return (f"速度 {task.encode_speed:.2f}x　输出平均码率 {output_rate}"
-                f"　已用 {self._format_duration(task.elapsed_seconds)}　剩余 {remaining}")
+            tags = ([ ("转码中 · 速度计算中…", "#e9edf2") ]
+                    if task.status in {"运行中", "已暂停", "暂停中"} else [])
+        else:
+            tags = [
+                (f"速度 {task.encode_speed:.2f}x", "#e3f4e7"),
+                (f"已用 {self._format_duration(task.elapsed_seconds)}", "#e9edf2"),
+                (f"剩余 {self._format_duration(task.remaining_seconds)}"
+                 if task.remaining_seconds is not None else "剩余 未知", "#e9edf2"),
+            ]
+            if task.output_bitrate_bps > 0:
+                rate_color = "#dff3e4"
+                source_rate = (
+                    task.media.size_bytes * 8 / task.media.duration_seconds
+                    if task.media.size_bytes and task.media.duration_seconds else None
+                )
+                if source_rate:
+                    rate_color = "#dff3e4" if task.output_bitrate_bps < source_rate else "#fde2e2"
+                label.setToolTip(
+                    "输出平均码率按当前输出大小 ÷ 已转码时长估算；颜色与视频列的源平均码率比较。"
+                )
+                tags.append((f"当前输出码率 {self._format_bitrate(task.output_bitrate_bps)}", rate_color))
+            duration = task.media.duration_seconds
+            if duration and task.output_bitrate_bps > 0:
+                predicted_size = task.output_bitrate_bps * duration / 8
+                tags.append((f"预计成品 {self._format_size(predicted_size)}", "#dcecfb"))
+        html = " ".join(
+            f'<span style="background-color:{color}; border:1px solid #a8b3bf; '
+            f'border-radius:5px; padding:2px 6px; white-space:nowrap">{text}</span>'
+            for text, color in tags
+        )
+        label.setTextFormat(Qt.TextFormat.RichText)
+        label.setText(html)
+        if not task.output_bitrate_bps:
+            label.setToolTip("当前输出码率按已生成文件大小 ÷ 已转码时长估算；预计成品大小按当前码率外推。")
 
     def _progress(self, identifier: str, percent: int, elapsed: float,
                   speed: float, remaining: float, output_bitrate: float) -> None:
