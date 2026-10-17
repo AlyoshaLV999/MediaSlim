@@ -224,6 +224,7 @@ class AudioPanel(QWidget):
         self.import_error = ""
         self.active: AudioWorker | None = None
         self._closing = False
+        self.skip_matching_format_enabled = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 2, 6, 2)
         layout.setSpacing(8)
@@ -234,6 +235,9 @@ class AudioPanel(QWidget):
         self.add_files = QPushButton("＋ 添加音频")
         self.add_folder = QPushButton("＋ 添加目录")
         self.recursive = QCheckBox("包括子目录")
+        self.skip_matching = QPushButton("跳过同格式")
+        self.skip_matching.setCheckable(True)
+        self.skip_matching.setToolTip("启用后跳过源编码与所选音频输出格式相同的任务。")
         self.auto_archive = QPushButton("自动归档")
         self.auto_archive.setCheckable(True)
         self.auto_archive.setToolTip(
@@ -243,12 +247,14 @@ class AudioPanel(QWidget):
         source_row.addWidget(self.add_files)
         source_row.addWidget(self.add_folder)
         source_row.addWidget(self.recursive)
+        source_row.addWidget(self.skip_matching)
         source_row.addWidget(self.auto_archive)
         source_row.addStretch()
         layout.addLayout(source_row)
         self.add_files.clicked.connect(self._choose_files)
         self.add_folder.clicked.connect(self._choose_folder)
         self.auto_archive.toggled.connect(lambda _checked: self.settings_changed.emit())
+        self.skip_matching.toggled.connect(self._set_skip_matching_format)
 
         settings = QGroupBox("音频输出参数 · 加入队列时生效")
         settings_layout = QVBoxLayout(settings)
@@ -385,6 +391,7 @@ class AudioPanel(QWidget):
         key = values.get("audio_format")
         self.auto_archive.setChecked(values.get("audio_archive_behavior") == "replace_smaller"
                                      and values.get("audio_auto_archive") is True)
+        self.skip_matching.setChecked(values.get("audio_skip_matching_format", False) is True)
         if isinstance(key, str) and key in self.format_buttons:
             self.format_buttons[key].setChecked(True)
         sample = values.get("audio_sample_rate")
@@ -408,6 +415,7 @@ class AudioPanel(QWidget):
         return {
             "audio_auto_archive": self.auto_archive.isChecked(),
             "audio_archive_behavior": "replace_smaller",
+            "audio_skip_matching_format": self.skip_matching.isChecked(),
             "audio_format": self._format_key(),
             "audio_sample_rate": self._selected_sample_rate(),
             "audio_bitrate_kbps": self._selected_bitrate(),
@@ -584,6 +592,8 @@ class AudioPanel(QWidget):
         remove.clicked.connect(lambda _checked=False, item=task: self._remove_task(item))
         self.table.setCellWidget(row, 4, remove)
         self._update_row(task)
+        if self.skip_matching_format_enabled and self._can_skip_format(task):
+            self._skip_matching_tasks([task])
 
     def _selected(self) -> list[AudioTask]:
         return [self.tasks[index.row()] for index in self.table.selectionModel().selectedRows()]
@@ -618,6 +628,40 @@ class AudioPanel(QWidget):
         self.remove_all.setEnabled(any(not (self.active and self.active.task is task)
                                        for task in self.tasks))
 
+    def _is_same_format(self, task: AudioTask) -> bool:
+        target_codecs = {
+            "mp3": {"mp3"}, "opus": {"opus"}, "ogg": {"vorbis"},
+            "aac": {"aac"}, "flac": {"flac"}, "wav": {"pcm_s16le"},
+        }
+        source_codec = (task.media.codec or "").strip().lower()
+        return source_codec in target_codecs.get(task.options.format_key, set())
+
+    def _can_skip_format(self, task: AudioTask) -> bool:
+        return (task.status in {"待开始", "正在排队", "已暂停"} and
+                (self.active is None or self.active.task is not task) and
+                self._is_same_format(task))
+
+    def _skip_matching_tasks(self, candidates: list[AudioTask]) -> int:
+        skipped = 0
+        for task in candidates:
+            if not self._can_skip_format(task):
+                continue
+            task.ready = False
+            task.status = "已跳过"
+            task.message = f"源编码 {task.media.codec} 与目标音频格式相同，按设置跳过"
+            self._update_row(task)
+            skipped += 1
+        if skipped:
+            self.status_message.emit(f"已跳过 {skipped} 个与目标格式相同的音频任务")
+        return skipped
+
+    def _set_skip_matching_format(self, enabled: bool) -> None:
+        self.skip_matching_format_enabled = enabled
+        self.settings_changed.emit()
+        if enabled:
+            self._skip_matching_tasks(self._selected() or self.tasks)
+            self._schedule()
+
     def _remove_task(self, task: AudioTask) -> bool:
         """Drop a non-running row only; files on disk remain untouched."""
         if self.active and self.active.task is task:
@@ -643,6 +687,9 @@ class AudioPanel(QWidget):
     def _start(self, tasks: list[AudioTask]) -> None:
         for task in list(tasks):
             if task.status not in {"待开始", "已暂停", "暂停中", "失败", "已停止", "输出已删除"}:
+                continue
+            if self.skip_matching_format_enabled and self._can_skip_format(task):
+                self._skip_matching_tasks([task])
                 continue
             if self.active and self.active.task is task:
                 self.active.control.resume()
