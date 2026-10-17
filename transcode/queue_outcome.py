@@ -11,7 +11,11 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from .media_info import VideoInfo, format_media_size
+from .media_info import format_media_size
+
+
+class MediaDuration(Protocol):
+    duration_seconds: float | None
 
 
 class ProgressData(Protocol):
@@ -22,7 +26,7 @@ class ProgressData(Protocol):
     remaining_seconds: float | None
     encode_speed: float
     output_bitrate_bps: float
-    media: VideoInfo
+    media: MediaDuration
 
 
 def _duration(seconds: float) -> str:

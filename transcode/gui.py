@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from .archive import archive_transcoded_videos
+from .audio_panel import AudioPanel
 from .compression_advice import build_compression_advice
 try:
     from .compare_view import ComparePanel
@@ -255,6 +256,8 @@ class MainWindow(QMainWindow):
         self.auto_archive.setChecked(bool(settings.get("auto_archive", False)))
         self.preserve_source.setChecked(bool(settings.get("preserve_source", True)))
         self.skip_matching.setChecked(bool(settings.get("skip_matching_codec", False)))
+        self.audio_panel.restore_settings(settings)
+        self.audio_panel.settings_changed.connect(self._save_settings)
         self._refresh_actions()
         self._refresh_advice()
 
@@ -268,22 +271,26 @@ class MainWindow(QMainWindow):
         brand.setStyleSheet("font-size: 17px; font-weight: 650; padding: 8px 4px;")
         nav.addWidget(brand)
         tasks_button = QPushButton("任务队列")
+        audio_button = QPushButton("音频任务")
         output_button = QPushButton("输出")
         compare_button = QPushButton("视频对比")
         settings_button = QPushButton("设置与日志")
         guide_button = QPushButton("参数指南")
         tasks_button.setCheckable(True)
+        audio_button.setCheckable(True)
         output_button.setCheckable(True)
         compare_button.setCheckable(True)
         settings_button.setCheckable(True)
         guide_button.setCheckable(True)
         tasks_button.setChecked(True)
         tasks_button.clicked.connect(lambda: self.pages.setCurrentIndex(0))
+        audio_button.clicked.connect(lambda: self.pages.setCurrentIndex(5))
         output_button.clicked.connect(lambda: self.pages.setCurrentIndex(1))
         compare_button.clicked.connect(lambda: self.pages.setCurrentIndex(2))
         settings_button.clicked.connect(lambda: self.pages.setCurrentIndex(3))
         guide_button.clicked.connect(lambda: self.pages.setCurrentIndex(4))
         nav.addWidget(tasks_button)
+        nav.addWidget(audio_button)
         nav.addWidget(output_button)
         nav.addWidget(compare_button)
         nav.addWidget(guide_button)
@@ -309,10 +316,14 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self.compare_panel)
         self.pages.addWidget(self._settings_page())
         self.pages.addWidget(self._guide_page())
+        self.audio_panel = AudioPanel()
+        self.audio_panel.status_message.connect(self.statusBar().showMessage)
+        self.pages.addWidget(self.audio_panel)
         escape = QShortcut(QKeySequence("Escape"), self)
         escape.activated.connect(self._leave_compare_fullscreen)
         def navigate(index: int) -> None:
             tasks_button.setChecked(index == 0)
+            audio_button.setChecked(index == 5)
             output_button.setChecked(index == 1)
             compare_button.setChecked(index == 2)
             settings_button.setChecked(index == 3)
@@ -1151,6 +1162,7 @@ class MainWindow(QMainWindow):
                 "auto_archive": self.auto_archive.isChecked(),
                 "preserve_source": self.preserve_source.isChecked(),
                 "skip_matching_codec": self.skip_matching_codec,
+                **self.audio_panel.settings(),
             })
         except OSError as error:
             LOG.exception("Cannot save settings")
@@ -1166,13 +1178,14 @@ class MainWindow(QMainWindow):
                 self.tuning_advice_layout.setDirection(direction)
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if self.active:
+        if self.active or self.audio_panel.active:
             choice = QMessageBox.question(self, "退出程序", "当前任务仍在运行。停止任务并退出？")
             if choice != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
-            self.active.control.cancel()
-            if not self.active.wait(15000):
+            if self.active:
+                self.active.control.cancel()
+            if self.active and not self.active.wait(15000):
                 event.ignore()
                 self.statusBar().showMessage("正在等待 FFmpeg 结束，请稍后重试退出")
                 return
@@ -1185,6 +1198,10 @@ class MainWindow(QMainWindow):
         if not self.output_panel.stop_scan():
             event.ignore()
             self.statusBar().showMessage("正在等待输出目录读取结束，请稍后重试退出")
+            return
+        if not self.audio_panel.shutdown():
+            event.ignore()
+            self.statusBar().showMessage("正在等待音频任务结束，请稍后重试退出")
             return
         self.compare_panel.shutdown()
         self._save_settings()
