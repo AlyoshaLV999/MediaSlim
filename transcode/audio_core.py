@@ -363,23 +363,27 @@ def transcode_audio(source: Path, options: AudioOptions, info: AudioInfo,
 def _audio_command(source: Path, options: AudioOptions, info: AudioInfo,
                    output: Path, muxer: str,
                    start: float | None = None, length: float | None = None,
-                   *, accurate_seek: bool = False) -> list[str]:
+                   *, accurate_seek: bool = False,
+                   concat_input: bool = False,
+                   lossless_segment: bool = False) -> list[str]:
     fmt = options.validate()
     command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
     if start is not None and length is not None and not accurate_seek:
         command += ["-ss", f"{start:.6f}"]
+    if concat_input:
+        command += ["-f", "concat", "-safe", "1"]
     command += ["-i", str(source)]
     if start is not None and length is not None and accurate_seek:
         command += ["-ss", f"{start:.6f}"]
     if length is not None:
         command += ["-t", f"{length:.6f}"]
     command += ["-map", "0:a:0", "-vn", "-sn", "-dn",
-                "-c:a", fmt.encoder]
+                "-c:a", "flac" if lossless_segment else fmt.encoder]
     if options.sample_rate is not None:
         command += ["-ar", str(options.sample_rate)]
     elif options.format_key == "ogg" and info.sample_rate not in FORMAT_SAMPLE_RATES["ogg"]:
         command += ["-ar", "48000"]
-    if fmt.lossy:
+    if fmt.lossy and not lossless_segment:
         command += ["-b:a", f"{options.bitrate_kbps}k"]
     return command + ["-progress", "pipe:1", "-f", muxer, str(output)]
 
@@ -409,10 +413,16 @@ def _transcode_audio_resumable(source: Path, options: AudioOptions, info: AudioI
                    "bitrate_kbps": options.bitrate_kbps, "source_identity": identity}
     if encoding_source != source:
         fingerprint["seek_source"] = "indexed_aac"
+    lossless_segments = options.format_key in {"mp3", "aac"}
+    if lossless_segments:
+        # Encoder priming/padding is repeated for every independently encoded
+        # MP3/AAC chunk. Encode them once, after assembling lossless chunks.
+        fingerprint["segment_codec"] = "flac"
 
     def segment_command(start: float, length: float, destination: Path) -> list[str]:
         return _audio_command(encoding_source, options, info, destination,
-                              "matroska", start, length)
+                              "matroska", start, length,
+                              lossless_segment=lossless_segments)
 
     def valid_segment(path: Path, length: float) -> bool:
         measured = probe_audio(path).duration_seconds
@@ -420,11 +430,17 @@ def _transcode_audio_resumable(source: Path, options: AudioOptions, info: AudioI
 
     def accurate_segment(start: float, length: float, destination: Path) -> list[str]:
         return _audio_command(encoding_source, options, info, destination,
-                              "matroska", start, length, accurate_seek=True)
+                              "matroska", start, length, accurate_seek=True,
+                              lossless_segment=lossless_segments)
+
+    def final_command(listing: Path, destination: Path) -> list[str]:
+        return _audio_command(listing, options, info, destination, fmt.muxer,
+                              concat_input=True)
 
     run_segmented("audio", identifier, source, fingerprint, duration,
                   segment_command, joined, progress, control,
-                  verify_segment=valid_segment, fallback_command=accurate_segment)
+                  verify_segment=valid_segment, fallback_command=accurate_segment,
+                  audio_final_command=final_command if lossless_segments else None)
     verified = probe_audio(joined)
     if (not verified.codec or not verified.size_bytes or verified.size_bytes <= 0
             or not verified.duration_seconds or abs(verified.duration_seconds - duration) > 1):

@@ -45,6 +45,10 @@ def checkpoint_progress(kind: str, identifier: str) -> int:
                 and isinstance(saved_options, dict)
                 and saved_options.get("seek_source") != "indexed_aac"):
             return 0  # Legacy raw-AAC segments must be rebuilt with accurate seeking.
+        if (kind == "audio" and isinstance(saved_options, dict)
+                and saved_options.get("format_key") in {"mp3", "aac"}
+                and saved_options.get("segment_codec") != "flac"):
+            return 0  # Legacy encoded chunks accumulate encoder padding.
         count = manifest["completed"]
         duration = manifest["duration"]
         if isinstance(count, int) and not isinstance(count, bool) and isinstance(duration, (int, float)) and duration > 0:
@@ -136,20 +140,23 @@ def _manifest(kind: str, identifier: str, source: Path, options: dict,
             raise ValueError("检查点格式无效；请从队列移除该任务后重新添加")
         if any(saved.get(key) != value for key, value in expected.items()):
             old_options = saved.get("options")
-            new_options = dict(options)
-            new_options.pop("seek_source", None)
-            can_rebuild_aac = (
-                kind == "audio" and options.get("seek_source") == "indexed_aac"
-                and isinstance(old_options, dict)
-                and "seek_source" not in old_options and old_options == new_options
+            missing_keys = set(options) - set(old_options) if isinstance(old_options, dict) else set()
+            can_rebuild_audio = (
+                kind == "audio" and isinstance(old_options, dict)
+                and {"format_key", "sample_rate", "bitrate_kbps", "source_identity"} <= old_options.keys()
+                and bool(missing_keys) and missing_keys <= {"seek_source", "segment_codec"}
+                and ("seek_source" not in missing_keys or options.get("seek_source") == "indexed_aac")
+                and ("segment_codec" not in missing_keys or options.get("segment_codec") == "flac")
+                and old_options == {key: value for key, value in options.items() if key in old_options}
                 and saved.get("version") == 1 and saved.get("source") == expected["source"]
                 and saved.get("identity") == expected["identity"]
             )
-            if not can_rebuild_aac:
+            if not can_rebuild_audio:
                 raise ValueError("源文件或转换参数已变化；请从队列移除该任务后重新添加")
-            # Old ADTS chunks can contain wrong spans even when they look valid.
-            # Leave the old files in place until newly encoded chunks replace them.
-            LOG.warning("Rebuilding legacy raw-AAC checkpoint for task %s", identifier)
+            # Old raw-ADTS seeks or independently encoded MP3/AAC chunks are
+            # incompatible with the new timeline. Replace committed chunks as
+            # they are re-encoded; keep the task itself in the queue.
+            LOG.warning("Rebuilding incompatible audio checkpoint for task %s", identifier)
             _atomic_json(path, {**expected, "completed": 0})
             saved = {**expected, "completed": 0}
         completed = saved.get("completed")
@@ -173,12 +180,14 @@ def run_segmented(
     joined: Path, progress: ProgressCallback | None, control: ProcessControl | None,
     verify_segment: Callable[[Path, float], bool] | None = None,
     fallback_command: Callable[[float, float, Path], list[str]] | None = None,
+    audio_final_command: Callable[[Path, Path], list[str]] | None = None,
 ) -> Path:
     """Commit each complete segment, then remux them; cancellation retains committed work.
 
     Every invocation verifies the source identity and settings. The active segment
     and joined file are disposable; the manifest advances only after a segment
-    has been encoded and atomically renamed.
+    has been encoded and atomically renamed. Audio callers can supply a final
+    encoder when lossless checkpoint segments need one output codec pass.
     """
     directory, completed = _manifest(kind, identifier, source, options, duration)
     total = math.ceil(duration / SEGMENT_SECONDS)
@@ -236,31 +245,39 @@ def run_segmented(
     if control and control.cancel_requested.is_set():
         raise UserCancelled("任务已停止，已完成的分段已保留")
     # FFmpeg concat's file list lives beside the chunks; simple relative names
-    # avoid quoting any user-controlled path in the demuxer script.
+    # avoid quoting any user-controlled path in the demuxer script. Matroska
+    # rounds each encoded audio chunk's duration; use the intended span so a
+    # few milliseconds per chunk do not accumulate into seconds on long jobs.
     listing = directory / "segments.ffconcat"
     listing.write_text("ffconcat version 1.0\n" + "".join(
-        f"file '{index:06d}{extension}'\n" for index in range(total)
+        f"file '{index:06d}{extension}'\n"
+        + (f"duration {min(SEGMENT_SECONDS, duration - index * SEGMENT_SECONDS):.6f}\n"
+           if kind == "audio" else "")
+        for index in range(total)
     ), encoding="utf-8")
     if _identity(source) != options["source_identity"]:
         raise RuntimeError("合并前源文件发生变化；已保留检查点供排查")
     joined.unlink(missing_ok=True)
     try:
-        command = ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
-                   "-f", "concat", "-safe", "1", "-i", str(listing)]
-        if kind == "video":
-            # Sparse subtitles cannot be sliced reliably with input seeking.
-            # Copy their original timeline only once during final remux.
-            command += ["-i", str(source), "-map", "0:v", "-map", "0:a?",
-                        "-map", "1:s?", "-map", "1:d?", "-map", "1:t?",
-                        "-map_metadata", "1", "-map_chapters", "1"]
+        if audio_final_command is not None and kind == "audio":
+            command = audio_final_command(listing, joined)
         else:
-            command += ["-map", "0"]
-        # FLAC STREAMINFO carries the first segment's sample count. Re-encoding
-        # losslessly writes an accurate count for the whole concatenated stream.
-        command += ["-c:a", "flac"] if kind == "audio" and joined.suffix == ".flac" else ["-c", "copy"]
-        if kind == "video":
-            command += ["-movflags", "+faststart"]
-        command += ["-progress", "pipe:1", str(joined)]
+            command = ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
+                       "-f", "concat", "-safe", "1", "-i", str(listing)]
+            if kind == "video":
+                # Sparse subtitles cannot be sliced reliably with input seeking.
+                # Copy their original timeline only once during final remux.
+                command += ["-i", str(source), "-map", "0:v", "-map", "0:a?",
+                            "-map", "1:s?", "-map", "1:d?", "-map", "1:t?",
+                            "-map_metadata", "1", "-map_chapters", "1"]
+            else:
+                command += ["-map", "0"]
+            # FLAC STREAMINFO carries the first segment's sample count. Re-encoding
+            # losslessly writes an accurate count for the whole concatenated stream.
+            command += ["-c:a", "flac"] if kind == "audio" and joined.suffix == ".flac" else ["-c", "copy"]
+            if kind == "video":
+                command += ["-movflags", "+faststart"]
+            command += ["-progress", "pipe:1", str(joined)]
         result = run_ffmpeg_with_progress(command, duration, lambda *_: None, control)
         if result.returncode or not joined.is_file() or joined.stat().st_size == 0:
             raise RuntimeError(f"合并转换分段失败：{result.stderr[-1000:]}")
