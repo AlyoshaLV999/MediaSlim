@@ -269,8 +269,9 @@ def transcode_video(
     min_save_ratio: float,
     progress_callback: ProgressCallback | None = None,
     control: ProcessControl | None = None,
+    encoder: str | None = None,
 ) -> dict:
-    """Probe, transcode, and validate one video; return a result for archiving."""
+    """Probe, transcode with the chosen encoder, and validate one video for archiving."""
     if control and control.cancel_requested.is_set():
         return make_result("cancelled", input_path, None, "任务已停止")
     if not input_path.exists():
@@ -331,6 +332,7 @@ def transcode_video(
         preset,
         fps=effective_fps,
         max_bitrate=effective_max_bitrate,
+        encoder=encoder,
     )
 
     extras: list[str] = []
@@ -402,5 +404,6 @@ def transcode_video(
     result_item["source_size"] = source_size
     result_item["output_size"] = output_size
     return result_item
+
 
 

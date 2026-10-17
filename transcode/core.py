@@ -38,6 +38,10 @@ TARGET_ENCODER = {
     "h265": "libx265",
     "av1": "libsvtav1",
 }
+AVAILABLE_ENCODERS = {
+    "h265": frozenset({"libx265", "hevc_nvenc"}),
+    "av1": frozenset({"libsvtav1", "av1_nvenc"}),
+}
 
 # libsvtav1 的 preset 是整数；沿用 CLI/场景预设的速度名称时转换为近似档位。
 AV1_PRESET_BY_NAME = {
@@ -183,18 +187,29 @@ def command_exists(name: str) -> bool:
     return shutil.which(name) is not None
 
 
-def ensure_tools(codec: str) -> None:
+def resolve_encoder(codec: str, encoder: str | None = None) -> str:
+    """Resolve an encoder compatible with the selected output codec."""
+    if codec not in AVAILABLE_ENCODERS:
+        raise ValueError(f"不支持的目标编码格式: {codec}")
+    selected = encoder or TARGET_ENCODER[codec]
+    if selected not in AVAILABLE_ENCODERS[codec]:
+        raise ValueError(f"编码器 {selected} 与目标格式 {codec} 不匹配")
+    return selected
+
+
+def ensure_tools(codec: str, encoder: str | None = None) -> None:
+    """Check that FFmpeg and FFprobe exist and FFmpeg lists the chosen encoder."""
     missing_tools = [name for name in ("ffmpeg", "ffprobe") if not command_exists(name)]
     if missing_tools:
         raise RuntimeError(f"缺少必要命令: {', '.join(missing_tools)}。请先安装 FFmpeg。")
 
-    encoder = TARGET_ENCODER[codec]
+    selected = resolve_encoder(codec, encoder)
     result = run_command(["ffmpeg", "-hide_banner", "-encoders"])
     if result.returncode != 0:
         raise RuntimeError("无法读取 ffmpeg 编码器列表。")
 
-    if encoder not in result.stdout:
-        raise RuntimeError(f"当前 ffmpeg 不支持编码器 {encoder}，无法输出 {codec}。")
+    if not re.search(rf"^\s*V\S*\s+{re.escape(selected)}\s", result.stdout, re.M):
+        raise RuntimeError(f"当前 FFmpeg 不支持编码器 {selected}，请安装包含该编码器的版本。")
 
 
 def ffprobe_json(video_path: Path) -> Optional[dict]:
@@ -520,12 +535,25 @@ def double_bitrate(bitrate: str) -> str:
     return f"{value * 2:g}{unit}"
 
 
-def resolve_encoder_preset(codec: str, preset: str) -> str:
-    """Map shared speed labels to each encoder's accepted preset syntax.
+def resolve_encoder_preset(codec: str, preset: str, encoder: str | None = None) -> str:
+    """Map shared speed labels to the selected encoder's preset syntax.
 
     AV1 additionally accepts explicit integer presets from 0 (slow) to 13
-    (fast). H.265 retains the existing pass-through behavior.
+    (fast); NVENC accepts p1–p7. H.265 software retains pass-through behavior.
     """
+    selected = resolve_encoder(codec, encoder)
+    if selected.endswith("_nvenc"):
+        nvenc_presets = {
+            "ultrafast": "p1", "superfast": "p1", "veryfast": "p2",
+            "faster": "p3", "fast": "p3", "medium": "p5",
+            "slow": "p6", "slower": "p7", "veryslow": "p7",
+        }
+        normalized = preset.strip().lower()
+        if normalized in nvenc_presets:
+            return nvenc_presets[normalized]
+        if re.fullmatch(r"p[1-7]", normalized):
+            return normalized
+        raise ValueError(f"NVENC 预设无效: {preset!r}，请使用速度名称或 p1–p7")
     if codec != "av1":
         return preset
     normalized = preset.strip().lower()
@@ -602,6 +630,7 @@ def build_ffmpeg_command(
     preset: str,
     fps: Optional[float] = None,
     max_bitrate: Optional[str] = None,
+    encoder: str | None = None,
 ) -> list[str]:
     """
     构造 ffmpeg 转码命令。
@@ -609,14 +638,18 @@ def build_ffmpeg_command(
     :param input_path: 源视频路径。
     :param output_path: 目标 MP4 输出路径。
     :param codec: 目标编码，取值 "h265" 或 "av1"。
-    :param crf: CRF 质量参数。
+    :param crf: 软件编码器使用 CRF，NVENC 使用 CQ；值越小越清晰。
     :param preset: 通用速度名称；AV1 也允许 0–13 的数值。
     :param fps: 实际生效的目标输出帧率；None 表示保持源帧率。
     :param max_bitrate: 实际生效的视频峰值码率上限（如 "4M"）；None 表示不做码率限制。
         调用方应先用 resolve_effective_max_bitrate 根据源码率判断是否确实需要限制。
+    :param encoder: 可选 FFmpeg 编码器名称；None 时沿用原来的软件编码器。
     :return: 完整 ffmpeg 命令参数列表。
     """
-    video_codec = TARGET_ENCODER[codec]
+    video_codec = resolve_encoder(codec, encoder)
+    hardware = video_codec.endswith("_nvenc")
+    if not (1 <= crf <= 51 if hardware else 0 <= crf <= 63):
+        raise ValueError("NVENC CQ 应在 1–51 之间" if hardware else "CRF 应在 0–63 之间")
 
     command: list[str] = [
         "ffmpeg",
@@ -627,9 +660,13 @@ def build_ffmpeg_command(
         "-i", str(input_path),
         "-map", "0",
         "-c:v", video_codec,
-        "-preset", resolve_encoder_preset(codec, preset),
-        "-crf", str(crf),
+        "-preset", resolve_encoder_preset(codec, preset, video_codec),
     ]
+
+    if hardware:
+        command += ["-rc", "vbr", "-cq", str(crf), "-b:v", "0"]
+    else:
+        command += ["-crf", str(crf)]
 
     if fps is not None:
         command += ["-vf", f"fps={fps:g}"]
@@ -719,5 +756,6 @@ def format_media_speed(media_seconds_per_second: float) -> str:
     if media_seconds_per_second >= 60:
         return f"{media_seconds_per_second / 60:.2f} 分钟/s"
     return f"{media_seconds_per_second:.2f} 秒/s"
+
 
 

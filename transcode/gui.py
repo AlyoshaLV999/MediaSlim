@@ -12,22 +12,25 @@ from uuid import uuid4
 from PySide6.QtCore import QThread, Qt, QTimer, Signal, QUrl, QSize
 from PySide6.QtGui import QCloseEvent, QDesktopServices, QIcon, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QGroupBox, QHBoxLayout,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton,
-    QSpinBox, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QScrollArea, QSpinBox, QStackedWidget, QTableWidget, QTableWidgetItem, QTextBrowser, QVBoxLayout,
     QWidget, QHeaderView, QAbstractItemView,
 )
 
 from .archive import archive_transcoded_videos
 from .core import (
-    DEFAULT_CRF, DEFAULT_PRESET, VIDEO_PROFILES, collect_videos, ensure_tools,
-    parse_bitrate, resolve_encoder_preset,
+    DEFAULT_CRF, DEFAULT_PRESET, VIDEO_PROFILES, collect_videos,
+    ensure_tools, parse_bitrate, resolve_encoder_preset,
 )
 from .process import ProcessControl, transcode_video
+from .presets import METHOD_PRESETS
+from .guide import guide_markdown
+from .output_view import OutputPanel
 from .settings import data_directory, export_log, load_settings, save_settings, setup_logging
 
 LOG = logging.getLogger(__name__)
-FINISHED = {"已完成", "已归档", "已跳过", "未归档", "失败", "已停止"}
+FINISHED = {"已完成", "已归档", "已跳过", "未归档", "失败", "已停止", "输出已删除"}
 
 
 @dataclass
@@ -37,6 +40,7 @@ class Task:
     identifier: str
     source: Path
     codec: str
+    encoder: str
     crf: int
     preset: str
     fps: float | None
@@ -55,6 +59,7 @@ class ConversionSettings:
     """Validated options captured before an asynchronous import begins."""
 
     codec: str
+    encoder: str
     crf: int
     preset: str
     fps: float | None
@@ -124,14 +129,14 @@ class TaskThread(QThread):
                 assert task.result is not None
                 result = archive_transcoded_videos([dict(task.result)], task.preserve_source)[0]
             else:
-                ensure_tools(task.codec)
+                ensure_tools(task.codec, task.encoder)
                 task.output_dir.mkdir(parents=True, exist_ok=True)
                 result = transcode_video(
                     task.source, task.codec, task.crf, task.preset, task.fps,
                     task.max_bitrate, task.output_dir, "force", False, 0.03,
                     progress_callback=lambda value: self.progress_changed.emit(
                         task.identifier, -1 if value is None else int(value)
-                    ), control=self.control,
+                    ), control=self.control, encoder=task.encoder,
                 )
                 if (task.auto_archive and result["status"] in {"success", "low_saving"}
                         and not self.control.cancel_requested.is_set()):
@@ -170,7 +175,10 @@ class MainWindow(QMainWindow):
             LOG.warning("Settings unavailable: %s", error)
             self.statusBar().showMessage(f"无法读取设置，使用默认值：{error}")
         self.output_path.setText(str(settings.get("output_dir") or data_directory() / "output"))
-        self.codec.setCurrentIndex(1 if settings.get("codec") == "av1" else 0)
+        self.codec.button(1 if settings.get("codec") == "av1" else 0).setChecked(True)
+        saved_method = str(settings.get("method", "cpu-balanced"))
+        self.method_buttons[saved_method if saved_method in METHOD_PRESETS else "cpu-balanced"].setChecked(True)
+        self._apply_method()
         profile_index = self.profile.findData(settings.get("profile"))
         self.profile.setCurrentIndex(max(profile_index, 0))
         try:
@@ -184,10 +192,10 @@ class MainWindow(QMainWindow):
         try:
             saved_fps = float(settings.get("fps") or 0)
             if math.isfinite(saved_fps) and 0 <= saved_fps <= 240:
-                self.fps.setValue(saved_fps)
+                self._set_fps(saved_fps)
         except (TypeError, ValueError, OverflowError):
             LOG.warning("Invalid stored FPS; using profile default")
-        self.max_bitrate.setText(str(settings.get("max_bitrate") or ""))
+        self._set_bitrate(str(settings.get("max_bitrate") or ""))
         self.auto_archive.setChecked(bool(settings.get("auto_archive", False)))
         self.preserve_source.setChecked(bool(settings.get("preserve_source", True)))
         self._refresh_actions()
@@ -202,13 +210,21 @@ class MainWindow(QMainWindow):
         brand.setStyleSheet("font-size: 17px; font-weight: 650; padding: 8px 4px;")
         nav.addWidget(brand)
         tasks_button = QPushButton("任务队列")
+        output_button = QPushButton("输出")
         settings_button = QPushButton("设置与日志")
+        guide_button = QPushButton("参数指南")
         tasks_button.setCheckable(True)
+        output_button.setCheckable(True)
         settings_button.setCheckable(True)
+        guide_button.setCheckable(True)
         tasks_button.setChecked(True)
         tasks_button.clicked.connect(lambda: self.pages.setCurrentIndex(0))
-        settings_button.clicked.connect(lambda: self.pages.setCurrentIndex(1))
+        output_button.clicked.connect(lambda: self.pages.setCurrentIndex(1))
+        settings_button.clicked.connect(lambda: self.pages.setCurrentIndex(2))
+        guide_button.clicked.connect(lambda: self.pages.setCurrentIndex(3))
         nav.addWidget(tasks_button)
+        nav.addWidget(output_button)
+        nav.addWidget(guide_button)
         nav.addStretch()
         nav.addWidget(settings_button)
         nav_host = QWidget()
@@ -217,18 +233,42 @@ class MainWindow(QMainWindow):
         outer.addWidget(nav_host)
         self.pages = QStackedWidget()
         self.pages.addWidget(self._task_page())
+        self.output_panel = OutputPanel()
+        self.output_path = self.output_panel.output_path
+        self.output_panel.directory_changed.connect(self._save_settings)
+        self.output_panel.file_deleted.connect(self._output_deleted)
+        self.output_panel.status_message.connect(self.statusBar().showMessage)
+        self.pages.addWidget(self.output_panel)
         self.pages.addWidget(self._settings_page())
-        self.pages.currentChanged.connect(lambda index: (
-            tasks_button.setChecked(index == 0), settings_button.setChecked(index == 1)
-        ))
+        self.pages.addWidget(self._guide_page())
+        def navigate(index: int) -> None:
+            tasks_button.setChecked(index == 0)
+            output_button.setChecked(index == 1)
+            settings_button.setChecked(index == 2)
+            guide_button.setChecked(index == 3)
+            if index == 1:
+                self.output_panel.schedule_refresh()
+        self.pages.currentChanged.connect(navigate)
         outer.addWidget(self.pages, 1)
         self.setCentralWidget(host)
         self.statusBar().showMessage("添加视频或目录，选择任务后开始")
         self.setStyleSheet("""
-            QPushButton { min-height: 28px; padding: 2px 9px; }
-            QPushButton:focus, QLineEdit:focus, QComboBox:focus, QTableWidget:focus {
-                border: 2px solid #2257a5;
+            QMainWindow, QWidget { background: #f6f8fb; color: #17212d; }
+            QGroupBox { background: #fff; border: 1px solid #8996a6;
+                        border-radius: 6px; margin-top: 11px; padding-top: 7px;
+                        font-weight: 600; }
+            QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 5px; }
+            QPushButton { min-height: 28px; padding: 2px 9px; background: #fff;
+                          border: 1px solid #8291a3; border-radius: 5px; }
+            QPushButton:hover { background: #e4edf8; }
+            QPushButton:pressed { background: #c8dcf3; }
+            QPushButton:checked { color: #fff; background: #20549a; border-color: #20549a; }
+            QPushButton:disabled { color: #526070; background: #e6e9ed; border-color: #a2aab3; }
+            QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTableWidget, QTextBrowser {
+                background: #fff; color: #17212d; border: 1px solid #8291a3; border-radius: 4px;
             }
+            QPushButton:focus, QLineEdit:focus, QComboBox:focus, QSpinBox:focus,
+            QDoubleSpinBox:focus, QTableWidget:focus { border: 2px solid #20549a; }
             QTableWidget { gridline-color: #a8abb0; }
         """)
 
@@ -250,58 +290,139 @@ class MainWindow(QMainWindow):
             source_row.addWidget(widget)
         source_row.addStretch()
         layout.addLayout(source_row)
-        options = QHBoxLayout()
-        options.addWidget(QLabel("格式"))
-        self.codec = QComboBox()
-        self.codec.addItems(["H.265 (MP4)", "AV1 (MP4)"])
-        options.addWidget(self.codec)
-        options.addWidget(QLabel("场景"))
+        controls = QWidget()
+        controls_layout = QVBoxLayout(controls)
+        controls_layout.setContentsMargins(0, 0, 2, 0)
+        controls_layout.setSpacing(6)
+        encoding = QGroupBox("编码格式与方案")
+        encoding_layout = QVBoxLayout(encoding)
+        encoding_layout.setSpacing(6)
+        format_row = QHBoxLayout()
+        format_row.setSpacing(6)
+        format_row.addWidget(QLabel("格式"))
+        self.codec = QButtonGroup(self)
+        for identifier, label in ((0, "H.265 · MP4"), (1, "AV1 · MP4")):
+            button = QPushButton(label)
+            button.setCheckable(True)
+            self.codec.addButton(button, identifier)
+            format_row.addWidget(button)
+        self.codec.button(0).setChecked(True)
+        self.codec.idClicked.connect(self._apply_method)
+        format_row.addSpacing(10)
+        format_row.addWidget(QLabel("内容场景"))
         self.profile = QComboBox()
         self.profile.addItem("默认（原帧率）", None)
         for key in sorted(VIDEO_PROFILES):
             self.profile.addItem(key, key)
-        options.addWidget(self.profile)
-        self.auto_archive = QCheckBox("自动归档")
-        self.auto_archive.setToolTip("每个任务校验成功后归档；是否覆盖源文件由“保留原文件”决定")
-        self.preserve_source = QCheckBox("保留原文件")
-        self.preserve_source.setToolTip("默认开启；关闭后归档可能替换或删除源视频")
-        options.addWidget(self.auto_archive)
-        options.addWidget(self.preserve_source)
-        options.addStretch()
-        layout.addLayout(options)
-        parameters = QGridLayout()
-        parameters.addWidget(QLabel("质量 CRF"), 0, 0)
+        self.profile.setFixedWidth(155)
+        format_row.addWidget(self.profile)
+        format_row.addStretch()
+        encoding_layout.addLayout(format_row)
+        method_row = QHBoxLayout()
+        method_row.setSpacing(6)
+        method_row.addWidget(QLabel("编码方案"))
+        self.method = QButtonGroup(self)
+        self.method_buttons: dict[str, QPushButton] = {}
+        for identifier, (key, preset) in enumerate(METHOD_PRESETS.items()):
+            button = QPushButton(preset.label)
+            button.setCheckable(True)
+            button.setProperty("method", key)
+            button.setToolTip(preset.description)
+            self.method.addButton(button, identifier)
+            self.method_buttons[key] = button
+            method_row.addWidget(button)
+        self.method_buttons["cpu-balanced"].setChecked(True)
+        self.method.idClicked.connect(self._apply_method)
+        method_row.addStretch()
+        encoding_layout.addLayout(method_row)
+        controls_layout.addWidget(encoding)
+
+        tuning = QGroupBox("画质与压缩限制")
+        tuning_layout = QVBoxLayout(tuning)
+        tuning_layout.setSpacing(6)
+        quality_row = QHBoxLayout()
+        quality_row.setSpacing(6)
+        self.quality_label = QLabel("质量 CRF")
+        quality_row.addWidget(self.quality_label)
         self.crf = QSpinBox()
         self.crf.setRange(0, 63)
         self.crf.setValue(DEFAULT_CRF)
-        self.crf.setToolTip("越低画质越高，文件通常越大；H.265 常用 24–30，AV1 常用 28–36")
-        parameters.addWidget(self.crf, 0, 1)
-        parameters.addWidget(QLabel("速度"), 0, 2)
+        self.crf.setFixedWidth(70)
+        quality_row.addWidget(self.crf)
+        quality_row.addSpacing(10)
+        quality_row.addWidget(QLabel("编码速度"))
         self.speed_preset = QComboBox()
         self.speed_preset.addItems([
             "ultrafast", "superfast", "veryfast", "faster", "fast",
             "medium", "slow", "slower", "veryslow",
         ])
         self.speed_preset.setCurrentText(DEFAULT_PRESET)
-        self.speed_preset.setToolTip("AV1 会自动映射到 libsvtav1 的数值档位")
-        parameters.addWidget(self.speed_preset, 0, 3)
-        parameters.addWidget(QLabel("帧率上限"), 1, 0)
+        self.speed_preset.setFixedWidth(112)
+        quality_row.addWidget(self.speed_preset)
+        quality_row.addStretch()
+        tuning_layout.addLayout(quality_row)
+
+        fps_row = QHBoxLayout()
+        fps_row.setSpacing(6)
+        fps_row.addWidget(QLabel("帧率上限"))
+        self.fps_choices = QButtonGroup(self)
+        for identifier, label in ((0, "原帧率"), (24, "24"), (30, "30"), (60, "60"), (-2, "自定义")):
+            button = QPushButton(label)
+            button.setCheckable(True)
+            self.fps_choices.addButton(button, identifier)
+            fps_row.addWidget(button)
         self.fps = QDoubleSpinBox()
-        self.fps.setRange(0, 240)
+        self.fps.setRange(1, 240)
         self.fps.setDecimals(2)
-        self.fps.setSpecialValueText("保持原帧率")
-        self.fps.setToolTip("仅在源帧率更高时降帧；0 表示保持原帧率")
-        parameters.addWidget(self.fps, 1, 1)
-        parameters.addWidget(QLabel("峰值码率"), 1, 2)
+        self.fps.setFixedWidth(82)
+        self.fps.setValue(48)
+        self.fps.setToolTip("仅当源帧率更高时降低帧率")
+        self.fps.setVisible(False)
+        fps_row.addWidget(self.fps)
+        fps_row.addStretch()
+        self.fps_choices.button(0).setChecked(True)
+        self.fps_choices.idClicked.connect(self._select_fps)
+        tuning_layout.addLayout(fps_row)
+
+        bitrate_row = QHBoxLayout()
+        bitrate_row.setSpacing(6)
+        bitrate_row.addWidget(QLabel("峰值码率"))
+        self.bitrate_choices = QButtonGroup(self)
+        for identifier, label in ((0, "不限"), (2, "2M"), (4, "4M"), (6, "6M"), (-2, "自定义")):
+            button = QPushButton(label)
+            button.setCheckable(True)
+            self.bitrate_choices.addButton(button, identifier)
+            bitrate_row.addWidget(button)
         self.max_bitrate = QLineEdit()
-        self.max_bitrate.setMaximumWidth(130)
-        self.max_bitrate.setPlaceholderText("不限，如 4M")
-        self.max_bitrate.setToolTip("例如 4M 或 6000k；留空表示不设置上限")
+        self.max_bitrate.setFixedWidth(90)
+        self.max_bitrate.setPlaceholderText("如 4.5M")
+        self.max_bitrate.setToolTip("正数及可选 k/M/G 单位；留空即不限")
         self.max_bitrate.textChanged.connect(lambda: self.max_bitrate.setStyleSheet(""))
-        parameters.addWidget(self.max_bitrate, 1, 3)
-        parameters.setColumnStretch(1, 1)
-        parameters.setColumnStretch(3, 1)
-        layout.addLayout(parameters)
+        self.max_bitrate.setVisible(False)
+        bitrate_row.addWidget(self.max_bitrate)
+        bitrate_row.addStretch()
+        self.bitrate_choices.button(0).setChecked(True)
+        self.bitrate_choices.idClicked.connect(self._select_bitrate)
+        tuning_layout.addLayout(bitrate_row)
+        controls_layout.addWidget(tuning)
+
+        archive_row = QHBoxLayout()
+        archive_row.setSpacing(12)
+        archive_row.addWidget(QLabel("文件处理"))
+        self.auto_archive = QCheckBox("自动归档")
+        self.auto_archive.setToolTip("每个任务校验成功后归档；是否覆盖源文件由“保留原文件”决定")
+        self.preserve_source = QCheckBox("保留原文件")
+        self.preserve_source.setToolTip("默认开启；关闭后归档可能替换或删除源视频")
+        archive_row.addWidget(self.auto_archive)
+        archive_row.addWidget(self.preserve_source)
+        archive_row.addStretch()
+        controls_layout.addLayout(archive_row)
+        controls_scroll = QScrollArea()
+        controls_scroll.setWidgetResizable(True)
+        controls_scroll.setMaximumHeight(300)
+        controls_scroll.setMinimumHeight(150)
+        controls_scroll.setWidget(controls)
+        layout.addWidget(controls_scroll)
         self.profile.currentIndexChanged.connect(self._apply_profile)
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(["视频", "编码", "状态", "进度", "结果 / 位置"])
@@ -345,17 +466,7 @@ class MainWindow(QMainWindow):
         heading = QLabel("设置与日志")
         heading.setStyleSheet("font-size: 18px; font-weight: 650;")
         layout.addWidget(heading)
-        form = QFormLayout()
-        path_line = QHBoxLayout()
-        self.output_path = QLineEdit()
-        self.output_path.setPlaceholderText("输出目录")
-        browse = QPushButton("浏览…")
-        browse.clicked.connect(self._choose_output)
-        path_line.addWidget(self.output_path, 1)
-        path_line.addWidget(browse)
-        form.addRow("临时输出目录", path_line)
-        layout.addLayout(form)
-        hint = QLabel("新加入的任务使用当前输出目录与编码选项；已有任务保留加入时的设置。")
+        hint = QLabel("输出目录可在“输出”页修改。新加入的任务使用当前目录与编码选项；已有任务保留加入时的设置。")
         hint.setWordWrap(True)
         layout.addWidget(hint)
         log_row = QHBoxLayout()
@@ -369,19 +480,90 @@ class MainWindow(QMainWindow):
         layout.addLayout(log_row)
         return page
 
-    def _choose_output(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "选择输出目录", self.output_path.text())
-        if folder:
-            self.output_path.setText(folder)
-            self._save_settings()
+    def _guide_page(self) -> QWidget:
+        """Show the local encoding guide inside the existing navigation stack."""
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setSpacing(8)
+        title = QLabel("参数与压缩指南")
+        title.setStyleSheet("font-size: 18px; font-weight: 650;")
+        layout.addWidget(title)
+        browser = QTextBrowser()
+        browser.setOpenExternalLinks(True)
+        browser.setMarkdown(guide_markdown())
+        layout.addWidget(browser)
+        return page
+
+    def _output_deleted(self, path: Path) -> None:
+        """Keep queue results in sync when the output page removes a file."""
+        for task in self.tasks:
+            if task.result and task.result.get("output") == path:
+                task.result["output"] = None
+                task.result["message"] = "输出文件已从输出目录删除"
+                task.status = "输出已删除"
+                self._update_row(task)
+
+    def _codec_name(self) -> str:
+        return "av1" if self.codec.checkedId() == 1 else "h265"
+
+    def _method_key(self) -> str:
+        button = self.method.checkedButton()
+        return str(button.property("method")) if button else "cpu-balanced"
+
+    def _apply_method(self, _identifier: int = 0) -> None:
+        """Use a codec-specific starting value and label for the selected encoder."""
+        method = METHOD_PRESETS[self._method_key()]
+        self.quality_label.setText("质量 CQ" if method.hardware else "质量 CRF")
+        self.crf.setRange(1 if method.hardware else 0, 51 if method.hardware else 63)
+        self.crf.setValue(method.quality(self._codec_name()))
+        self.crf.setToolTip("数值越低通常越清晰、体积越大；CQ 与 CRF 不可直接比较")
+        self.speed_preset.setCurrentText(method.speed)
+
+    def _select_fps(self, identifier: int) -> None:
+        self.fps.setVisible(identifier == -2)
+        if identifier == -2 and self.fps.value() < 1:
+            self.fps.setValue(48)
+
+    def _set_fps(self, value: float) -> None:
+        """Restore a saved or scene FPS, retaining custom values."""
+        identifier = int(value) if value in (0, 24, 30, 60) else -2
+        self.fps_choices.button(identifier).setChecked(True)
+        if identifier == -2:
+            self.fps.setValue(value)
+        self._select_fps(identifier)
+
+    def _selected_fps(self) -> float | None:
+        identifier = self.fps_choices.checkedId()
+        return (self.fps.value() if identifier == -2 else float(identifier)) if identifier else None
+
+    def _select_bitrate(self, identifier: int) -> None:
+        self.max_bitrate.setVisible(identifier == -2)
+
+    def _set_bitrate(self, value: str) -> None:
+        """Restore predefined bitrate buttons or an exact custom input."""
+        normalized = value.strip().upper()
+        identifier = {"": 0, "2M": 2, "4M": 4, "6M": 6}.get(normalized, -2)
+        self.bitrate_choices.button(identifier).setChecked(True)
+        if identifier == -2:
+            self.max_bitrate.setText(value)
+        self._select_bitrate(identifier)
+
+    def _selected_bitrate(self) -> str | None:
+        identifier = self.bitrate_choices.checkedId()
+        if identifier == -2:
+            return self.max_bitrate.text().strip() or None
+        return f"{identifier}M" if identifier else None
 
     def _apply_profile(self, _index: int = 0) -> None:
-        """Load a profile into editable controls; later edits override its values."""
+        """Load a content scene; hardware quality remains on its CQ scale."""
         profile = VIDEO_PROFILES.get(self.profile.currentData())
-        self.crf.setValue(profile["crf"] if profile else DEFAULT_CRF)
-        self.speed_preset.setCurrentText(profile["preset"] if profile else DEFAULT_PRESET)
-        self.fps.setValue(profile["fps"] if profile and profile["fps"] else 0)
-        self.max_bitrate.setText(profile["max_bitrate"] if profile else "")
+        method = METHOD_PRESETS[self._method_key()]
+        self.crf.setValue(method.quality(self._codec_name()) if method.hardware else (
+            profile["crf"] if profile else method.quality(self._codec_name())
+        ))
+        self.speed_preset.setCurrentText(profile["preset"] if profile else method.speed)
+        self._set_fps(profile["fps"] if profile and profile["fps"] else 0)
+        self._set_bitrate(profile["max_bitrate"] if profile else "")
 
     def _choose_files(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(self, "添加视频", "", "视频文件 (*.mp4 *.mkv *.avi *.mov *.wmv *.flv *.webm *.m4v *.ts *.mts *.m2ts *.3gp *.mpeg *.mpg)")
@@ -401,7 +583,8 @@ class MainWindow(QMainWindow):
             self.import_settings = self._read_conversion_settings()
         except ValueError as error:
             self.statusBar().showMessage(str(error))
-            self.max_bitrate.setFocus()
+            if self.bitrate_choices.checkedId() == -2 and self._selected_bitrate():
+                self.max_bitrate.setFocus()
             return
         self.importer = ImportThread(path, self.recursive.isChecked(), self.import_settings.output_dir, files)
         self.importer.item_found.connect(self._add_task)
@@ -422,22 +605,20 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"导入完成，共 {len(self.tasks)} 个队列任务")
 
     def _output_dir(self) -> Path:
-        raw = self.output_path.text().strip()
-        if not raw:
-            raise ValueError("请先在设置中指定输出目录")
-        return Path(raw).expanduser().resolve()
+        return self.output_panel.directory()
 
     def _read_conversion_settings(self) -> ConversionSettings:
         """Validate user input before any task is added to the queue."""
-        codec = "h265" if self.codec.currentIndex() == 0 else "av1"
+        codec = self._codec_name()
+        encoder = METHOD_PRESETS[self._method_key()].encoder(codec)
         preset = self.speed_preset.currentText()
-        resolve_encoder_preset(codec, preset)
-        bitrate = self.max_bitrate.text().strip() or None
+        resolve_encoder_preset(codec, preset, encoder)
+        bitrate = self._selected_bitrate()
         if bitrate is not None and parse_bitrate(bitrate) is None:
             self.max_bitrate.setStyleSheet("border: 2px solid #b3261e;")
             raise ValueError("峰值码率格式无效，请输入正数及可选单位，例如 4M 或 6000k")
         return ConversionSettings(
-            codec, self.crf.value(), preset, self.fps.value() or None,
+            codec, encoder, self.crf.value(), preset, self._selected_fps(),
             bitrate, self._output_dir(), self.auto_archive.isChecked(),
             self.preserve_source.isChecked(),
         )
@@ -449,11 +630,12 @@ class MainWindow(QMainWindow):
         options = self.import_settings
         assert options is not None
         task = Task(
-            uuid4().hex, path, options.codec, options.crf, options.preset,
+            uuid4().hex, path, options.codec, options.encoder, options.crf, options.preset,
             options.fps, options.max_bitrate, options.output_dir,
             options.auto_archive, options.preserve_source,
         )
         self.task_ids.add(path)
+        self.output_panel.set_sources(self.task_ids)
         self.tasks.append(task)
         row = self.table.rowCount()
         self.table.insertRow(row)
@@ -483,7 +665,8 @@ class MainWindow(QMainWindow):
         self.table.item(row, 1).setText(task.codec.upper())
         fps_text = f"上限 {task.fps:g} fps" if task.fps else "保持原帧率"
         self.table.item(row, 1).setToolTip(
-            f"CRF {task.crf} · {task.preset} · {fps_text} · "
+            f"{task.encoder} · {'CQ' if task.encoder.endswith('_nvenc') else 'CRF'} {task.crf} · "
+            f"{task.preset} · {fps_text} · "
             f"码率上限 {task.max_bitrate or '不限'}"
         )
         self.table.item(row, 2).setText(task.status)
@@ -575,6 +758,7 @@ class MainWindow(QMainWindow):
 
     def _launch(self, worker: TaskThread) -> None:
         self.active = worker
+        self.output_panel.set_busy(True)
         worker.progress_changed.connect(self._progress)
         worker.state_changed.connect(self._state)
         worker.result_ready.connect(self._result)
@@ -608,11 +792,13 @@ class MainWindow(QMainWindow):
             task.progress = 100
         self._update_row(task)
         self.statusBar().showMessage(f"{task.source.name}：{task.status} — {result.get('message', '')}")
+        self.output_panel.schedule_refresh()
 
     def _worker_ended(self) -> None:
         assert self.active is not None
         self.active.deleteLater()
         self.active = None
+        self.output_panel.set_busy(False)
         self._refresh_actions()
         QTimer.singleShot(0, self._schedule_next)
 
@@ -655,12 +841,13 @@ class MainWindow(QMainWindow):
         try:
             save_settings({
                 "output_dir": self.output_path.text().strip(),
-                "codec": "h265" if self.codec.currentIndex() == 0 else "av1",
+                "codec": self._codec_name(),
+                "method": self._method_key(),
                 "profile": self.profile.currentData(),
                 "crf": self.crf.value(),
                 "preset": self.speed_preset.currentText(),
-                "fps": self.fps.value(),
-                "max_bitrate": self.max_bitrate.text().strip(),
+                "fps": self._selected_fps() or 0,
+                "max_bitrate": self._selected_bitrate() or "",
                 "auto_archive": self.auto_archive.isChecked(),
                 "preserve_source": self.preserve_source.isChecked(),
             })
@@ -685,6 +872,10 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 self.statusBar().showMessage("正在等待视频预览读取结束，请稍后重试退出")
                 return
+        if not self.output_panel.stop_scan():
+            event.ignore()
+            self.statusBar().showMessage("正在等待输出目录读取结束，请稍后重试退出")
+            return
         self._save_settings()
         super().closeEvent(event)
 
@@ -700,3 +891,4 @@ def main() -> None:
     window = MainWindow(log_path)
     window.show()
     sys.exit(app.exec())
+
