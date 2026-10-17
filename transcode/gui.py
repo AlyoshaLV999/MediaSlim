@@ -531,15 +531,17 @@ class MainWindow(QMainWindow):
         controls_scroll.setWidget(controls)
         layout.addWidget(controls_scroll)
         self.profile.currentIndexChanged.connect(self._apply_profile)
-        self.table = QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels(["视频", "状态", "进度 / 结果位置"])
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["视频", "状态", "进度 / 结果位置", ""])
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
         self.table.setColumnWidth(1, 94)
+        self.table.setColumnWidth(3, 48)
         self.table.setIconSize(QSize(96, 54))
         self.table.setItemDelegateForColumn(0, VideoCellDelegate(self.table))
         self.table.itemSelectionChanged.connect(self._refresh_actions)
@@ -559,8 +561,9 @@ class MainWindow(QMainWindow):
         self.start_all = QPushButton("▶ 全部开始")
         self.pause_all = QPushButton("Ⅱ 全部暂停")
         self.archive_one = QPushButton("归档所选")
+        self.remove_all = QPushButton("移除全部")
         buttons = (self.start_one, self.pause_one, self.stop_one,
-                   self.start_all, self.pause_all, self.archive_one)
+                   self.start_all, self.pause_all, self.archive_one, self.remove_all)
         for button in buttons:
             actions.addWidget(button)
         actions.addStretch()
@@ -570,6 +573,7 @@ class MainWindow(QMainWindow):
         self.start_all.clicked.connect(self._start_everything)
         self.pause_all.clicked.connect(self._pause_everything)
         self.archive_one.clicked.connect(self._archive_selected)
+        self.remove_all.clicked.connect(self._remove_all_tasks)
         layout.addLayout(actions)
         return page
 
@@ -835,6 +839,20 @@ class MainWindow(QMainWindow):
         for column in (1,):
             self.table.setItem(row, column, QTableWidgetItem())
         self.table.setCellWidget(row, 2, QueueOutcomeWidget())
+        remove_button = QPushButton("×")
+        remove_button.setAccessibleName(f"移除 {path.name}")
+        remove_button.setToolTip("移除此视频条目")
+        remove_button.setFixedSize(30, 30)
+        remove_button.setStyleSheet(
+            "QPushButton { color: #a12622; font-size: 20px; font-weight: 600; padding: 0; }"
+            "QPushButton:hover { color: #fff; background: #b3261e; }"
+        )
+        remove_button.clicked.connect(lambda _checked=False, item=task: self._remove_task(item))
+        remove_cell = QWidget()
+        remove_layout = QHBoxLayout(remove_cell)
+        remove_layout.setContentsMargins(2, 2, 2, 2)
+        remove_layout.addWidget(remove_button, 0, Qt.AlignmentFlag.AlignCenter)
+        self.table.setCellWidget(row, 3, remove_cell)
         self._update_row(task)
         if self.skip_matching_codec and self._can_skip_codec(task):
             self._skip_matching_tasks([task])
@@ -842,6 +860,39 @@ class MainWindow(QMainWindow):
 
     def _selected(self) -> list[Task]:
         return [self.tasks[index.row()] for index in self.table.selectionModel().selectedRows()]
+
+    def _remove_task(self, task: Task) -> bool:
+        """Remove an idle queue item without detaching an active worker from its task."""
+        if task not in self.tasks:
+            return False
+        if self.active and self.active.task is task:
+            self.statusBar().showMessage("当前运行或归档中的任务不能移除，请先停止并等待任务结束")
+            return False
+        row = self.tasks.index(task)
+        task.ready = False
+        self.tasks.pop(row)
+        self.table.removeRow(row)
+        self.task_ids.discard(task.source)
+        self.output_panel.set_sources(self.task_ids)
+        if task.source in (self.compare_panel.source_path, self.compare_panel.output_path):
+            self.compare_panel.clear()
+            self.compare_panel.status.setText("队列视频已移除，对比播放已关闭。")
+        self._refresh_comparison_pairs()
+        self._refresh_advice()
+        self._refresh_actions()
+        return True
+
+    def _remove_all_tasks(self) -> None:
+        active_task = self.active.task if self.active else None
+        removable = [task for task in self.tasks if task is not active_task]
+        for task in reversed(removable):
+            self._remove_task(task)
+        if active_task:
+            self.statusBar().showMessage("已移除其他队列条目；当前运行或归档中的任务保留")
+        elif removable:
+            self.statusBar().showMessage(f"已移除全部 {len(removable)} 个队列条目")
+        else:
+            self.statusBar().showMessage("队列为空")
 
     def _refresh_advice(self, *_args: object) -> None:
         """Explain the selected source against controls that affect new tasks."""
