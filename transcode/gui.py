@@ -225,10 +225,7 @@ class MainWindow(QMainWindow):
         self._apply_method()
         profile_index = self.profile.findData(settings.get("profile"))
         self.profile.setCurrentIndex(max(profile_index, 0))
-        try:
-            self.crf.setValue(int(settings.get("crf", self.crf.value())))
-        except (TypeError, ValueError, OverflowError):
-            LOG.warning("Invalid stored CRF; using profile default")
+        self._restore_quality(settings.get("crf", self.crf.value()))
         preset_index = self.speed_preset.findText(str(settings.get("preset", self.speed_preset.currentText())))
         self.speed_preset.setCurrentIndex(
             preset_index if preset_index >= 0 else self.speed_preset.findText(DEFAULT_PRESET)
@@ -343,9 +340,14 @@ class MainWindow(QMainWindow):
         self.add_file = QPushButton("＋ 添加视频")
         self.add_folder = QPushButton("＋ 添加目录")
         self.recursive = QCheckBox("包括子目录")
+        self.skip_matching = QPushButton("跳过同编码")
+        self.skip_matching.setToolTip(
+            "开始转换前跳过所选的同编码待处理任务；未选择时检查全部待处理任务。"
+        )
         self.add_file.clicked.connect(self._choose_files)
         self.add_folder.clicked.connect(self._choose_folder)
-        for widget in (self.add_file, self.add_folder, self.recursive):
+        self.skip_matching.clicked.connect(self._skip_matching_codec)
+        for widget in (self.add_file, self.add_folder, self.recursive, self.skip_matching):
             source_row.addWidget(widget)
         source_row.addStretch()
         layout.addLayout(source_row)
@@ -483,17 +485,15 @@ class MainWindow(QMainWindow):
         controls_scroll.setWidget(controls)
         layout.addWidget(controls_scroll)
         self.profile.currentIndexChanged.connect(self._apply_profile)
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["视频", "编码", "状态", "进度", "结果 / 位置"])
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["视频", "状态", "进度 / 结果位置"])
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        self.table.setColumnWidth(1, 78)
-        self.table.setColumnWidth(2, 94)
-        self.table.setColumnWidth(3, 130)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.table.setColumnWidth(1, 94)
         self.table.setIconSize(QSize(96, 54))
         self.table.setItemDelegateForColumn(0, VideoCellDelegate(self.table))
         self.table.itemSelectionChanged.connect(self._refresh_actions)
@@ -505,10 +505,8 @@ class MainWindow(QMainWindow):
         self.start_all = QPushButton("▶ 全部开始")
         self.pause_all = QPushButton("Ⅱ 全部暂停")
         self.archive_one = QPushButton("归档所选")
-        self.skip_matching = QPushButton("跳过同编码")
-        self.skip_matching.setToolTip("跳过所选待处理任务；未选择时检查全部待处理任务。只比较视频编码格式。")
         buttons = (self.start_one, self.pause_one, self.stop_one,
-                   self.start_all, self.pause_all, self.skip_matching, self.archive_one)
+                   self.start_all, self.pause_all, self.archive_one)
         for button in buttons:
             actions.addWidget(button)
         actions.addStretch()
@@ -518,7 +516,6 @@ class MainWindow(QMainWindow):
         self.start_all.clicked.connect(self._start_everything)
         self.pause_all.clicked.connect(self._pause_everything)
         self.archive_one.clicked.connect(self._archive_selected)
-        self.skip_matching.clicked.connect(self._skip_matching_codec)
         layout.addLayout(actions)
         return page
 
@@ -633,6 +630,23 @@ class MainWindow(QMainWindow):
         self.crf.setValue(method.quality(self._codec_name()))
         self.crf.setToolTip("数值越低通常越清晰、体积越大；CQ 与 CRF 不可直接比较")
         self.speed_preset.setCurrentText(method.speed)
+
+    def _restore_quality(self, value: object) -> None:
+        """Restore a saved CRF/CQ only when it fits the selected encoder's scale."""
+        try:
+            if isinstance(value, bool):
+                raise ValueError("boolean is not a quality value")
+            quality = int(value)
+        except (TypeError, ValueError, OverflowError):
+            LOG.warning("Invalid stored CRF/CQ; using the selected method default")
+            return
+        if self.crf.minimum() <= quality <= self.crf.maximum():
+            self.crf.setValue(quality)
+        else:
+            LOG.warning(
+                "Stored quality %s is outside the selected encoder range %s–%s; using its default",
+                quality, self.crf.minimum(), self.crf.maximum(),
+            )
 
     def _select_fps(self, identifier: int) -> None:
         self.fps.setVisible(identifier == -2)
@@ -754,7 +768,7 @@ class MainWindow(QMainWindow):
         self.tasks.append(task)
         row = self.table.rowCount()
         self.table.insertRow(row)
-        self.table.setRowHeight(row, 120)
+        self.table.setRowHeight(row, 104)
         title = QTableWidgetItem(path.name)
         tags = media_badges(info)
         title.setData(Qt.ItemDataRole.UserRole, tags)
@@ -764,13 +778,19 @@ class MainWindow(QMainWindow):
             if pixmap.loadFromData(image):
                 title.setIcon(QIcon(pixmap))
         self.table.setItem(row, 0, title)
-        for column in (1, 2, 4):
+        for column in (1,):
             self.table.setItem(row, column, QTableWidgetItem())
         progress = QProgressBar()
         progress.setRange(0, 100)
         progress.setValue(0)
         progress.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.table.setCellWidget(row, 3, progress)
+        result = QLabel()
+        result.setWordWrap(True)
+        result.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        progress_result = QStackedWidget()
+        progress_result.addWidget(progress)
+        progress_result.addWidget(result)
+        self.table.setCellWidget(row, 2, progress_result)
         self._update_row(task)
         self._refresh_actions()
 
@@ -779,22 +799,23 @@ class MainWindow(QMainWindow):
 
     def _update_row(self, task: Task) -> None:
         row = self.tasks.index(task)
-        self.table.item(row, 1).setText(task.codec.upper())
-        fps_text = f"上限 {task.fps:g} fps" if task.fps else "保持原帧率"
-        self.table.item(row, 1).setToolTip(
-            f"{task.encoder} · {'CQ' if task.encoder.endswith('_nvenc') else 'CRF'} {task.crf} · "
-            f"{task.preset} · {fps_text} · "
-            f"码率上限 {task.max_bitrate or '不限'}"
-        )
-        self.table.item(row, 2).setText(task.status)
-        self.table.item(row, 2).setToolTip(task.result.get("message", "") if task.result else task.status)
-        progress = self.table.cellWidget(row, 3)
-        assert isinstance(progress, QProgressBar)
+        self.table.item(row, 1).setText(task.status)
+        self.table.item(row, 1).setToolTip(task.result.get("message", "") if task.result else task.status)
+        progress_result = self.table.cellWidget(row, 2)
+        assert isinstance(progress_result, QStackedWidget)
+        progress = progress_result.widget(0)
+        result_label = progress_result.widget(1)
+        assert isinstance(progress, QProgressBar) and isinstance(result_label, QLabel)
         progress.setValue(task.progress)
         if task.result:
             output = task.result.get("archived_to") or task.result.get("output")
-            self.table.item(row, 4).setText(str(output) if output else task.result.get("message", ""))
-            self.table.item(row, 4).setToolTip(task.result.get("message", ""))
+            result_label.setText(str(output) if output else task.result.get("message", ""))
+            result_label.setToolTip(task.result.get("message", ""))
+            progress_result.setCurrentWidget(result_label)
+        else:
+            result_label.clear()
+            result_label.setToolTip("")
+            progress_result.setCurrentWidget(progress)
         self._refresh_actions()
 
     def _refresh_actions(self) -> None:

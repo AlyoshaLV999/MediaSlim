@@ -9,7 +9,7 @@ class VideoCellDelegate(QStyledItemDelegate):
     """Paint video details without placing interactive widgets over row selection."""
 
     def sizeHint(self, option, index) -> QSize:
-        return QSize(320, 120)
+        return QSize(320, 104)
 
     def paint(self, painter: QPainter, option, index) -> None:
         painter.save()
@@ -20,12 +20,12 @@ class VideoCellDelegate(QStyledItemDelegate):
         icon = index.data(Qt.ItemDataRole.DecorationRole)
         if isinstance(icon, QIcon) and not icon.isNull():
             pixmap = icon.pixmap(QSize(88, 50))
-            painter.drawPixmap(QRect(content_x, option.rect.y() + 10, 88, 50), pixmap)
+            painter.drawPixmap(QRect(content_x, option.rect.y() + 27, 88, 50), pixmap)
             content_x += 96
             available -= 96
         available = max(available, 1)
         painter.setPen(QColor("#17212d"))
-        title = QRect(content_x, option.rect.y() + 5, available, 39)
+        title = QRect(content_x, option.rect.y() + 2, available, 30)
         painter.save()
         painter.setClipRect(title)
         text_option = QTextOption(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
@@ -36,13 +36,13 @@ class VideoCellDelegate(QStyledItemDelegate):
         badges = index.data(Qt.ItemDataRole.UserRole) or []
         metrics = painter.fontMetrics()
         x = content_x
-        y = option.rect.y() + 47
+        y = option.rect.y() + 34
         last_x = content_x + available
         for label, background in badges:
             width = min(metrics.horizontalAdvance(label) + 16, available)
             if x + width > last_x and x > content_x:
                 x = content_x
-                y += 23
+                y += 22
             if y + 20 > option.rect.bottom() - 2:
                 break
             tag = QRect(x, y, width, 20)
