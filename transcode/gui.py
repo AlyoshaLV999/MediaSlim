@@ -93,6 +93,7 @@ class Task:
     elapsed_seconds: float = 0.0
     remaining_seconds: float | None = None
     encode_speed: float = 0.0
+    output_bitrate_bps: float = 0.0
     result: dict | None = None
 
 
@@ -155,7 +156,7 @@ class ImportThread(QThread):
 class TaskThread(QThread):
     """Run one transcoding or archiving operation and emit only Qt signals."""
 
-    progress_changed = Signal(str, int, float, float, float)
+    progress_changed = Signal(str, int, float, float, float, float)
     state_changed = Signal(str, str)
     result_ready = Signal(str, object)
 
@@ -179,7 +180,7 @@ class TaskThread(QThread):
                 result = transcode_video(
                     task.source, task.codec, task.crf, task.preset, task.fps,
                     task.max_bitrate, task.output_dir, "force", False, 0.03,
-                    progress_callback=lambda value, media_seconds, elapsed: self.progress_changed.emit(
+                    progress_callback=lambda value, media_seconds, elapsed, output_bitrate: self.progress_changed.emit(
                         task.identifier,
                         -1 if value is None else int(value),
                         elapsed,
@@ -188,6 +189,7 @@ class TaskThread(QThread):
                             / (media_seconds / elapsed)) if media_seconds > 0 and
                             task.media.duration_seconds and
                             task.media.duration_seconds > media_seconds else -1.0,
+                        output_bitrate,
                     ), control=self.control, encoder=task.encoder,
                 )
                 if (task.auto_archive and result["status"] in {"success", "low_saving"}
@@ -978,11 +980,14 @@ class MainWindow(QMainWindow):
         if task.elapsed_seconds <= 0:
             return "" if task.status not in {"运行中", "已暂停", "暂停中"} else "速度计算中…"
         remaining = "未知" if task.remaining_seconds is None else self._format_duration(task.remaining_seconds)
-        return (f"速度 {task.encode_speed:.2f}x　已用 {self._format_duration(task.elapsed_seconds)}"
-                f"　剩余 {remaining}")
+        output_rate = (f"{task.output_bitrate_bps / 1_000_000:.2f} Mbps"
+                       if task.output_bitrate_bps >= 1_000_000 else
+                       f"{task.output_bitrate_bps / 1_000:.0f} kbps")
+        return (f"速度 {task.encode_speed:.2f}x　输出平均码率 {output_rate}"
+                f"　已用 {self._format_duration(task.elapsed_seconds)}　剩余 {remaining}")
 
     def _progress(self, identifier: str, percent: int, elapsed: float,
-                  speed: float, remaining: float) -> None:
+                  speed: float, remaining: float, output_bitrate: float) -> None:
         task = next((item for item in self.tasks if item.identifier == identifier), None)
         if task:
             if percent >= 0:
@@ -990,6 +995,7 @@ class MainWindow(QMainWindow):
             task.elapsed_seconds = elapsed
             task.encode_speed = speed
             task.remaining_seconds = remaining if remaining >= 0 else None
+            task.output_bitrate_bps = output_bitrate
             self._update_row(task)
 
     def _state(self, identifier: str, state: str) -> None:

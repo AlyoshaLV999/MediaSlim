@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from .core import UserCancelled
 
 
-ProgressCallback = Callable[[float | None, float, float], None]
+ProgressCallback = Callable[[float | None, float, float, float], None]
 
 
 @dataclass
@@ -154,13 +154,23 @@ def run_ffmpeg_with_progress(
                         last_time = current_time
                         last_activity_at = time.monotonic()
                         if progress_callback:
+                            try:
+                                output_bitrate = output_path.stat().st_size * 8 / current_time
+                            except OSError:
+                                output_bitrate = 0.0
                             progress_callback(min(100.0, current_time / duration * 100)
                                               if duration and duration > 0 else None,
                                               current_time,
-                                              max(0.001, time.monotonic() - started_at - paused_seconds))
+                                              max(0.001, time.monotonic() - started_at - paused_seconds),
+                                              output_bitrate)
                 elif line == "progress=end" and progress_callback:
                     elapsed = max(0.001, time.monotonic() - started_at - paused_seconds)
-                    progress_callback(100.0, duration or last_time, elapsed)
+                    media_time = duration or last_time
+                    try:
+                        output_bitrate = output_path.stat().st_size * 8 / media_time
+                    except OSError:
+                        output_bitrate = 0.0
+                    progress_callback(100.0, media_time, elapsed, output_bitrate)
             try:
                 output_size = output_path.stat().st_size
             except OSError:
