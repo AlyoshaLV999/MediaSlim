@@ -1,4 +1,6 @@
 """FFmpeg process execution, progress reporting, and single-video orchestration."""
+import json
+import math
 import os
 import queue
 import signal
@@ -45,6 +47,167 @@ class ProcessControl:
     def cancel(self) -> None:
         self.cancel_requested.set()
         self.pause_requested.clear()
+
+
+def _read_video_packets(path: Path, start: float, duration: float) -> list[tuple[float, float | None]]:
+    """Read packet PTS values for one source interval without decoding its frames."""
+    command = [
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-read_intervals", f"{start:.9f}%+{duration:.9f}",
+        "-show_packets", "-show_entries", "packet=pts_time,duration_time",
+        "-of", "json", str(path),
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError(f"无法检查源视频时间轴：{error}") from error
+    if result.returncode:
+        raise RuntimeError(f"无法检查源视频时间轴：{result.stderr.strip()[-1000:]}")
+    try:
+        packets = json.loads(result.stdout).get("packets", [])
+    except (json.JSONDecodeError, AttributeError) as error:
+        raise RuntimeError("ffprobe 返回了无效的视频包时间信息") from error
+
+    parsed: list[tuple[float, float | None]] = []
+    for packet in packets:
+        try:
+            pts = float(packet["pts_time"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not math.isfinite(pts):
+            continue
+        try:
+            packet_duration = float(packet["duration_time"])
+        except (KeyError, TypeError, ValueError):
+            packet_duration = None
+        if packet_duration is not None and (not math.isfinite(packet_duration) or packet_duration <= 0):
+            packet_duration = None
+        parsed.append((pts, packet_duration))
+    return parsed
+
+
+def _video_segment_timeline(
+    path: Path, source_info: dict,
+) -> tuple[float, list[float], list[int], float]:
+    """Return source-based chunk spans, expected frame counts, and initial A/V offset."""
+    from .resume import SEGMENT_SECONDS
+
+    video_stream = get_video_stream(source_info) or {}
+    format_info = source_info.get("format", {})
+    try:
+        origin = float(format_info.get("start_time", video_stream.get("start_time", 0)) or 0)
+    except (TypeError, ValueError):
+        origin = 0.0
+    if not math.isfinite(origin):
+        origin = 0.0
+    format_duration = get_duration(source_info)
+    if format_duration is None:
+        try:
+            format_duration = float(video_stream.get("duration"))
+        except (TypeError, ValueError):
+            format_duration = None
+    if format_duration is None or not math.isfinite(format_duration) or format_duration <= 0:
+        raise RuntimeError("无法获取有效视频时长，不能建立准确的分段时间轴")
+    format_end = origin + format_duration
+
+    source_fps = parse_fps(video_stream.get("avg_frame_rate", ""))
+    fallback_frame_duration = 1 / source_fps if source_fps else None
+    video_end: float | None = None
+    # ffprobe seeks to a nearby keyframe, so an interval can otherwise stop short
+    # of its requested end. Increase the read-ahead until the final packet stabilizes.
+    for window in (SEGMENT_SECONDS, 30, 60, 120, 300, 900, 3600):
+        tail_start = max(origin, format_end - window)
+        previous_end: float | None = None
+        for extra in (0.25, 0.5, 1, 2, 4, 8, 16, 32, 64):
+            last_packets = _read_video_packets(
+                path, tail_start, format_end - tail_start + extra
+            )
+            if not last_packets:
+                break
+            last_pts, packet_duration = max(last_packets, key=lambda packet: packet[0])
+            if packet_duration is None:
+                prior_pts = sorted({pts for pts, _ in last_packets if pts < last_pts})
+                packet_duration = (
+                    last_pts - prior_pts[-1] if prior_pts else fallback_frame_duration
+                )
+            if packet_duration is None or packet_duration <= 0:
+                continue
+            candidate_end = last_pts + packet_duration
+            if previous_end is not None and abs(candidate_end - previous_end) <= 0.001:
+                video_end = candidate_end
+                break
+            previous_end = candidate_end
+        if video_end is not None:
+            break
+    if video_end is None:
+        raise RuntimeError("无法确定源视频最后一帧的时间")
+    duration = video_end - origin
+    if not math.isfinite(duration) or duration <= 0:
+        raise RuntimeError("源视频时间轴无效")
+
+    total = math.ceil(duration / SEGMENT_SECONDS)
+    first_pts: list[float] = []
+    frame_counts: list[int] = []
+    for index in range(total):
+        interval_start = origin + index * SEGMENT_SECONDS
+        interval_end = min(origin + (index + 1) * SEGMENT_SECONDS, video_end)
+        interval_duration = interval_end - interval_start
+        packets: list[tuple[float, float | None]] = []
+        covered = False
+        for extra in (0.25, 0.5, 1, 2, 4, 8, 16, 32, 64):
+            packets = _read_video_packets(path, interval_start, interval_duration + extra)
+            if not packets:
+                continue
+            last_interval_pts, last_interval_duration = max(packets, key=lambda packet: packet[0])
+            if index + 1 < total:
+                covered = last_interval_pts >= interval_end
+            else:
+                if last_interval_duration is None:
+                    prior_pts = sorted({pts for pts, _ in packets if pts < last_interval_pts})
+                    last_interval_duration = (
+                        last_interval_pts - prior_pts[-1]
+                        if prior_pts else fallback_frame_duration
+                    )
+                covered = (
+                    last_interval_duration is not None
+                    and last_interval_pts + last_interval_duration >= video_end - 0.001
+                )
+            if covered:
+                break
+        if not covered:
+            raise RuntimeError(f"无法完整读取源视频第 {index + 1} 段的帧时间")
+        matching = [pts for pts, _ in packets if interval_start <= pts < interval_end]
+        frame_counts.append(len(matching))
+        first_pts.append(min(matching) if matching else math.nan)
+
+    timeline_durations = []
+    for index, start_pts in enumerate(first_pts):
+        next_pts = first_pts[index + 1] if index + 1 < total else video_end
+        if not math.isfinite(start_pts) or not math.isfinite(next_pts) or next_pts <= start_pts:
+            timeline_durations.append(0.0)
+        else:
+            timeline_durations.append(next_pts - start_pts)
+    # The final remux preserves the source's absolute timestamp origin. Chunks
+    # themselves start at zero, so restore the first source PTS here.
+    initial_video_offset = first_pts[0]
+
+    if any(not math.isfinite(value) or value <= 0 for value in timeline_durations):
+        raise RuntimeError("源视频分段没有可用的帧；将使用整段转码以保持内容完整")
+    return duration, timeline_durations, frame_counts, initial_video_offset
+
+
+def _video_packet_count(path: Path) -> int | None:
+    """Count encoded video packets to reject chunks that lose or duplicate frames."""
+    command = [
+        "ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets",
+        "-show_entries", "stream=nb_read_packets", "-of", "json", str(path),
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
+        streams = json.loads(result.stdout).get("streams", []) if result.returncode == 0 else []
+        return int(streams[0]["nb_read_packets"]) if streams else None
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError, KeyError, TypeError, ValueError):
+        return None
 
 
 def _suspend_process(process: subprocess.Popen, suspend: bool) -> None:
@@ -362,6 +525,9 @@ def transcode_video(
         max_bitrate=effective_max_bitrate,
         encoder=encoder,
     )
+    # Keep non-zero source timestamps intact in whole-file fallback and FPS
+    # conversion paths so audio and video retain their original timeline.
+    command[1:1] = ["-copyts"]
 
     extras: list[str] = []
     if effective_fps is not None:
@@ -379,14 +545,35 @@ def transcode_video(
                 command, get_duration(source_info), progress_callback, control
             )
         else:
-            from .resume import run_segmented
+            from .resume import (
+                VIDEO_SEGMENT_TIMELINE_VERSION,
+                run_segmented,
+            )
             source_stat = input_path.stat()
             options = {
                 "codec": codec, "encoder": encoder, "crf": crf, "preset": preset,
                 "fps": effective_fps, "max_bitrate": effective_max_bitrate,
+                "segment_timeline": VIDEO_SEGMENT_TIMELINE_VERSION,
                 "source_identity": [source_stat.st_dev, source_stat.st_ino,
                                     source_stat.st_size, source_stat.st_mtime_ns],
             }
+            timeline_error: RuntimeError | None = None
+            if effective_fps is not None:
+                video_duration = 0.0
+                timeline_durations = []
+                expected_frame_counts = []
+                initial_video_offset = 0.0
+            else:
+                try:
+                    video_duration, timeline_durations, expected_frame_counts, initial_video_offset = (
+                        _video_segment_timeline(input_path, source_info)
+                    )
+                except RuntimeError as exc:
+                    timeline_error = exc
+                    video_duration = 0.0
+                    timeline_durations = []
+                    expected_frame_counts = []
+                    initial_video_offset = 0.0
 
             def segment_command(start: float, length: float, destination: Path,
                                 *, accurate: bool = False) -> list[str]:
@@ -395,39 +582,85 @@ def transcode_video(
                     effective_max_bitrate, encoder,
                 )
                 mapping = args.index("-map")
-                args[mapping:mapping + 2] = ["-map", "0:v", "-map", "0:a?"]
-                position = args.index("-i")
-                if accurate:
-                    args[position + 2:position + 2] = ["-ss", f"{start:.6f}", "-t", f"{length:.6f}"]
-                else:
-                    # Fast input seeking needs normalized timestamps for video;
-                    # copied audio can otherwise begin at a different offset.
-                    args[1:1] = ["-copyts", "-start_at_zero"]
+                args[mapping:mapping + 2] = ["-map", "0:v:0"]
+                args[1:1] = ["-copyts", "-start_at_zero"]
+                if not accurate:
                     position = args.index("-i")
-                    args[position:position] = ["-ss", f"{start:.6f}"]
-                    args[position + 4:position + 4] = ["-t", f"{length:.6f}"]
+                    args[position:position] = ["-ss", f"{start:.9f}"]
+                position = args.index("-i")
+                args[position + 2:position + 2] = ["-t", f"{length:.9f}"]
+                time_filter = (
+                    f"select=gte(t\\,{start:.9f})*lt(t\\,{start + length:.9f}),"
+                    "setpts=PTS-STARTPTS"
+                )
                 if "-vf" in args:
                     filter_position = args.index("-vf") + 1
-                    args[filter_position] = "setpts=PTS-STARTPTS," + args[filter_position]
+                    args[filter_position] = time_filter + "," + args[filter_position]
                 else:
-                    args[args.index("-c:a"):args.index("-c:a")] = ["-vf", "setpts=PTS-STARTPTS"]
+                    args[args.index("-c:a"):args.index("-c:a")] = ["-vf", time_filter]
+                args[-1:-1] = ["-fps_mode", "passthrough"]
                 return args
 
-            def valid_segment(path: Path, length: float) -> bool:
+            def valid_segment(path: Path, expected_duration: float) -> bool:
                 segment_info = ffprobe_json(path)
+                if segment_info is None:
+                    return False
                 segment_duration = get_duration(segment_info) if segment_info else None
-                return bool(segment_info and get_video_stream(segment_info)
-                            and len(get_audio_streams(segment_info)) == len(get_audio_streams(source_info))
-                            and segment_duration is not None and abs(segment_duration - length) <= 1)
+                try:
+                    index = int(path.name.split(".", 1)[0])
+                    expected_count = expected_frame_counts[index]
+                    video_start = float((get_video_stream(segment_info) or {}).get("start_time", 0) or 0)
+                except (IndexError, TypeError, ValueError):
+                    return False
+                actual_count = _video_packet_count(path)
+                return bool(
+                    segment_info
+                    and get_video_stream(segment_info)
+                    and not get_audio_streams(segment_info)
+                    and segment_duration is not None
+                    and abs(segment_duration - expected_duration) <= 0.05
+                    and abs(video_start) <= 0.01
+                    and actual_count == expected_count
+                )
 
-            run_segmented("video", checkpoint_id, input_path, options,
-                          get_duration(source_info) or 0, segment_command,
-                          output_path, progress_callback, control,
-                          verify_segment=valid_segment,
-                          fallback_command=lambda start, length, destination: segment_command(
-                              start, length, destination, accurate=True),
-                          )
-            result = subprocess.CompletedProcess(command, 0, "", "")
+            def final_video_command(listing: Path, destination: Path) -> list[str]:
+                # Video chunks are independently encoded; source audio/subtitles
+                # retain their original packet timestamps and are joined only once.
+                return [
+                    "ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
+                    "-copyts", "-itsoffset", f"{initial_video_offset:.9f}",
+                    "-f", "concat", "-safe", "1", "-i", str(listing),
+                    "-i", str(input_path),
+                    "-map", "0:v:0", "-map", "1:a?", "-map", "1:s?",
+                    "-map", "1:d?", "-map", "1:t?",
+                    "-map_metadata", "1", "-map_chapters", "1", "-c", "copy",
+                    "-movflags", "+faststart", "-progress", "pipe:1", str(destination),
+                ]
+
+            if effective_fps is not None:
+                print("提示：设置了输出帧率，采用全片转码以保持帧率采样相位连续。")
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                result = run_ffmpeg_with_progress(
+                    command, get_duration(source_info), progress_callback, control
+                )
+            elif timeline_error is not None or any(count == 0 for count in expected_frame_counts):
+                reason = str(timeline_error) if timeline_error else "源视频存在没有帧的分段"
+                print(f"提示：无法安全分段（{reason}），改为整段转码以保持时间轴准确。")
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                result = run_ffmpeg_with_progress(
+                    command, get_duration(source_info), progress_callback, control
+                )
+            else:
+                run_segmented(
+                    "video", checkpoint_id, input_path, options, video_duration,
+                    segment_command, output_path, progress_callback, control,
+                    verify_segment=valid_segment,
+                    fallback_command=lambda start, length, destination: segment_command(
+                        start, length, destination, accurate=True),
+                    video_final_command=final_video_command,
+                    timeline_durations=timeline_durations,
+                )
+                result = subprocess.CompletedProcess(command, 0, "", "")
     except UserCancelled as exc:
         output_path.unlink(missing_ok=True)
         return make_result("cancelled", input_path, None, str(exc))

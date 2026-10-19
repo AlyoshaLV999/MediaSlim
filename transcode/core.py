@@ -270,14 +270,28 @@ def parse_fps(rate: str) -> Optional[float]:
 
 
 def get_duration(info: dict) -> Optional[float]:
-    duration = info.get("format", {}).get("duration")
+    """Return playable duration, normalizing Matroska's absolute end timestamp."""
+    format_info = info.get("format", {})
+    duration = format_info.get("duration")
     if duration is None:
         return None
 
     try:
         result = float(duration)
-        return result if math.isfinite(result) and result > 0 else None
-    except ValueError:
+        if not math.isfinite(result):
+            return None
+        format_name = format_info.get("format_name", "")
+        if isinstance(format_name, str) and any(
+            name in format_name.split(",") for name in ("matroska", "webm")
+        ):
+            try:
+                start_time = float(format_info.get("start_time", 0) or 0)
+            except (TypeError, ValueError):
+                start_time = 0.0
+            if math.isfinite(start_time):
+                result -= start_time
+        return result if result > 0 else None
+    except (TypeError, ValueError):
         return None
 
 

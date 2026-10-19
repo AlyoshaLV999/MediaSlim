@@ -17,6 +17,7 @@ from .settings import data_directory
 
 LOG = logging.getLogger(__name__)
 SEGMENT_SECONDS = 15
+VIDEO_SEGMENT_TIMELINE_VERSION = "source_frame_pts_v1"
 _IDENTIFIER = re.compile(r"[0-9a-f]{32}\Z")
 
 
@@ -60,6 +61,9 @@ def _checkpoint_position(kind: str, identifier: str) -> tuple[float, float]:
                 and saved_options.get("format_key") in {"mp3", "aac"}
                 and saved_options.get("segment_codec") != "flac"):
             return 0.0, 0.0  # Legacy encoded chunks accumulate encoder padding.
+        if (kind == "video" and isinstance(saved_options, dict)
+                and saved_options.get("segment_timeline") != VIDEO_SEGMENT_TIMELINE_VERSION):
+            return 0.0, 0.0  # Old chunks used per-stream timestamps that could shift at joins.
         count = manifest["completed"]
         duration = manifest["duration"]
         if (isinstance(count, int) and not isinstance(count, bool) and count >= 0
@@ -166,12 +170,19 @@ def _manifest(kind: str, identifier: str, source: Path, options: dict,
                 and saved.get("version") == 1 and saved.get("source") == expected["source"]
                 and saved.get("identity") == expected["identity"]
             )
-            if not can_rebuild_audio:
+            can_rebuild_video = (
+                kind == "video" and isinstance(old_options, dict)
+                and bool(missing_keys) and missing_keys == {"segment_timeline"}
+                and options.get("segment_timeline") == VIDEO_SEGMENT_TIMELINE_VERSION
+                and old_options == {key: value for key, value in options.items() if key in old_options}
+                and saved.get("version") == 1 and saved.get("source") == expected["source"]
+                and saved.get("identity") == expected["identity"]
+            )
+            if not (can_rebuild_audio or can_rebuild_video):
                 raise ValueError("源文件或转换参数已变化；请从队列移除该任务后重新添加")
-            # Old raw-ADTS seeks or independently encoded MP3/AAC chunks are
-            # incompatible with the new timeline. Replace committed chunks as
-            # they are re-encoded; keep the task itself in the queue.
-            LOG.warning("Rebuilding incompatible audio checkpoint for task %s", identifier)
+            # Old audio chunks may have seek/padding errors, and old video chunks
+            # used a different timestamp origin. Rebuild them before joining.
+            LOG.warning("Rebuilding incompatible %s checkpoint for task %s", kind, identifier)
             _atomic_json(path, {**expected, "completed": 0})
             saved = {**expected, "completed": 0}
         completed = saved.get("completed")
@@ -196,6 +207,8 @@ def run_segmented(
     verify_segment: Callable[[Path, float], bool] | None = None,
     fallback_command: Callable[[float, float, Path], list[str]] | None = None,
     audio_final_command: Callable[[Path, Path], list[str]] | None = None,
+    video_final_command: Callable[[Path, Path], list[str]] | None = None,
+    timeline_durations: list[float] | None = None,
 ) -> Path:
     """Commit each complete segment, then remux them; cancellation retains committed work.
 
@@ -206,6 +219,12 @@ def run_segmented(
     """
     directory, completed = _manifest(kind, identifier, source, options, duration)
     total = math.ceil(duration / SEGMENT_SECONDS)
+    if timeline_durations is not None and len(timeline_durations) != total:
+        raise ValueError("视频分段时间轴与分段数量不匹配")
+    if timeline_durations is not None and any(
+        not math.isfinite(value) or value <= 0 for value in timeline_durations
+    ):
+        raise ValueError("视频分段时间轴包含无效时长")
     elapsed_before = 0.0
     extension = ".mp4" if kind == "video" else ".mkv"
     for index in range(completed, total):
@@ -233,8 +252,12 @@ def run_segmented(
             )
             if result.returncode:
                 raise RuntimeError(f"FFmpeg 分段转换失败：{result.stderr[-1000:]}")
+            expected_segment_duration = (
+                timeline_durations[index] if timeline_durations is not None else length
+            )
             if (partial.is_file() and verify_segment is not None
-                    and not verify_segment(partial, length) and fallback_command is not None):
+                    and not verify_segment(partial, expected_segment_duration)
+                    and fallback_command is not None):
                 LOG.warning("Fast seek produced an invalid %s segment %s; retrying with accurate seek", kind, index)
                 partial.unlink()
                 segment_elapsed += attempt_elapsed
@@ -246,7 +269,7 @@ def run_segmented(
                     raise RuntimeError(f"FFmpeg 精确定位转换失败：{result.stderr[-1000:]}")
             if not partial.is_file() or partial.stat().st_size == 0:
                 raise RuntimeError("FFmpeg 未生成有效的转换分段")
-            if verify_segment is not None and not verify_segment(partial, length):
+            if verify_segment is not None and not verify_segment(partial, expected_segment_duration):
                 raise RuntimeError("转换分段缺少媒体流或时长异常；已保留之前完成的检查点")
             if _identity(source) != options["source_identity"]:
                 raise RuntimeError("转换期间源文件发生变化；已保留检查点供排查")
@@ -273,7 +296,9 @@ def run_segmented(
     listing = directory / "segments.ffconcat"
     listing.write_text("ffconcat version 1.0\n" + "".join(
         f"file '{index:06d}{extension}'\n"
-        + (f"duration {min(SEGMENT_SECONDS, duration - index * SEGMENT_SECONDS):.6f}\n"
+        + (f"duration {timeline_durations[index]:.9f}\n"
+           if timeline_durations is not None else
+           f"duration {min(SEGMENT_SECONDS, duration - index * SEGMENT_SECONDS):.6f}\n"
            if kind == "audio" else "")
         for index in range(total)
     ), encoding="utf-8")
@@ -283,6 +308,8 @@ def run_segmented(
     try:
         if audio_final_command is not None and kind == "audio":
             command = audio_final_command(listing, joined)
+        elif video_final_command is not None and kind == "video":
+            command = video_final_command(listing, joined)
         else:
             command = ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
                        "-f", "concat", "-safe", "1", "-i", str(listing)]
