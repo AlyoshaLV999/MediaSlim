@@ -12,9 +12,9 @@ from pathlib import Path
 from collections.abc import Iterator
 from typing import Callable
 
-from .archive import _publish_unoccupied as _publish_audio
-from .core import UserCancelled
-from .process import ProcessControl, run_ffmpeg_with_progress
+from transcode.video.archive import _publish_unoccupied as _publish_audio
+from transcode.video.core import UserCancelled
+from transcode.video.process import ProcessControl, run_ffmpeg_with_progress
 
 
 LOG = logging.getLogger(__name__)
@@ -411,7 +411,7 @@ def _transcode_audio_resumable(source: Path, options: AudioOptions, info: AudioI
                                progress: AudioProgress | None, control: ProcessControl | None,
                                identifier: str) -> Path:
     """Resume committed chunks and publish only after complete audio verification."""
-    from .resume import checkpoint_directory, indexed_aac_source, run_segmented
+    from transcode.video.resume import checkpoint_directory, indexed_aac_source, run_segmented
 
     fmt = options.validate()
     source_stat = source.stat()

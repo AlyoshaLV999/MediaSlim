@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from .media_info import format_media_size
+from transcode.media.info import format_media_size
 
 
 class MediaDuration(Protocol):

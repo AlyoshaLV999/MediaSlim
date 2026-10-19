@@ -8,7 +8,7 @@ from dataclasses import asdict, fields, is_dataclass
 from pathlib import Path
 from typing import Any
 
-from .settings import data_directory
+from transcode.config.settings import data_directory
 
 
 def _json_value(value: Any) -> Any:

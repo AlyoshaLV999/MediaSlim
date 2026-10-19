@@ -7,7 +7,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from .core import parse_fps
+from transcode.video.core import parse_fps
 
 
 LOG = logging.getLogger(__name__)

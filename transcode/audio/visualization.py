@@ -16,15 +16,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from .audio_core import probe_audio
+from transcode.audio.core import probe_audio
 
 
 LOG = logging.getLogger(__name__)
 SAMPLE_RATE = 32000
 FRAME_SAMPLES = 1024
-MAX_BINS = 2048
-BANDS_HZ = (0, 80, 120, 180, 270, 400, 600, 900, 1350, 2000, 2900,
-            4200, 6000, 8000, 11000, 14000, 16000)
+MAX_BINS = 4096
+WAVE_SAMPLES = 64
+MAX_WAVE_BINS = 8192
+# Log frequency axis, with enough resolution to show harmonics at useful zoom levels.
+BANDS_HZ = (0,) + tuple(40 * (SAMPLE_RATE / 2 / 40) ** (index / 63)
+                        for index in range(64))
 BAND_COUNT = len(BANDS_HZ) - 1
 MIN_DB = -80.0
 _WINDOW = tuple(0.5 - 0.5 * math.cos(2 * math.pi * i / (FRAME_SAMPLES - 1))
@@ -33,6 +36,12 @@ _FREQUENCY_BANDS = tuple(
     next((band for band in range(BAND_COUNT)
           if BANDS_HZ[band] <= i * SAMPLE_RATE / FRAME_SAMPLES < BANDS_HZ[band + 1]), -1)
     for i in range(FRAME_SAMPLES // 2 + 1)
+)
+_NEAREST_FFT_BIN = tuple(
+    min(FRAME_SAMPLES // 2,
+        round(((BANDS_HZ[band] + BANDS_HZ[band + 1]) / 2)
+              * FRAME_SAMPLES / SAMPLE_RATE))
+    for band in range(BAND_COUNT)
 )
 
 
@@ -45,14 +54,27 @@ class AudioBin:
     peak: float
     rms: float
     bands: tuple[float, ...]
+    minimum: float = 0.0
+    maximum: float = 0.0
+
+
+@dataclass(frozen=True)
+class WaveformBin:
+    """Signed extrema from a short PCM window for a zoomable waveform."""
+
+    start: float
+    end: float
+    minimum: float
+    maximum: float
 
 
 @dataclass(frozen=True)
 class AudioAnalysis:
-    """Decoded timeline summary; memory use is bounded by MAX_BINS."""
+    """Decoded timeline summary with bounded spectral and waveform resolutions."""
 
     duration: float
     bins: tuple[AudioBin, ...]
+    waveform: tuple[WaveformBin, ...] = ()
 
 
 class AnalysisCancelled(Exception):
@@ -77,7 +99,9 @@ class AudioAnalyzer:
             except ProcessLookupError:
                 pass
 
-    def analyze(self, path: Path, progress: Callable[[float], None] | None = None) -> AudioAnalysis:
+    def analyze(self, path: Path, progress: Callable[[float], None] | None = None,
+                start_seconds: float = 0.0,
+                duration_seconds: float | None = None) -> AudioAnalysis:
         """Stream a file through FFmpeg, coarsening bins when duration is unknown.
 
         :raises AnalysisCancelled: if a new comparison replaces this one.
@@ -88,11 +112,23 @@ class AudioAnalyzer:
         expected = probe_audio(path, timeout=8).duration_seconds
         if self._cancelled.is_set():
             raise AnalysisCancelled()
-        stride = max(1, math.ceil((expected or 0) * SAMPLE_RATE /
+        if not math.isfinite(start_seconds) or start_seconds < 0:
+            raise ValueError("分析起点必须是非负有限秒数")
+        if duration_seconds is not None and (not math.isfinite(duration_seconds) or duration_seconds <= 0):
+            raise ValueError("分析窗口必须为正的有限秒数")
+        estimated_length = (duration_seconds if duration_seconds is not None else
+                            max(0.0, (expected or 0) - start_seconds))
+        stride = max(1, math.ceil(estimated_length * SAMPLE_RATE /
                                    (FRAME_SAMPLES * MAX_BINS)))
         command = ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error",
-                   "-i", str(path), "-map", "0:a:0", "-vn", "-ac", "1",
-                   "-ar", str(SAMPLE_RATE), "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1"]
+                   ]
+        if start_seconds:
+            command.extend(["-ss", f"{start_seconds:.6f}"])
+        command.extend(["-i", str(path)])
+        if duration_seconds is not None:
+            command.extend(["-t", f"{duration_seconds:.6f}"])
+        command.extend(["-map", "0:a:0", "-vn", "-ac", "1",
+                   "-ar", str(SAMPLE_RATE), "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1"])
         try:
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -106,8 +142,14 @@ class AudioAnalyzer:
                 except ProcessLookupError:
                     pass
         bins: list[AudioBin] = []
+        waveform: list[WaveformBin] = []
+        wave_stride = max(1, math.ceil(estimated_length * SAMPLE_RATE /
+                                       (WAVE_SAMPLES * MAX_WAVE_BINS)))
+        wave_index = 0
+        wave_min, wave_max = 1.0, -1.0
         frame_index = 0
         peak = energy = 0.0
+        minimum, maximum = 1.0, -1.0
         count = 0
         band_levels = [MIN_DB] * BAND_COUNT
         leftover = b""
@@ -129,7 +171,23 @@ class AudioAnalyzer:
                         raise RuntimeError("系统不支持 16 位 PCM 分析")
                     if sys.byteorder != "little":
                         samples.byteswap()
+                    for first in range(0, len(samples), WAVE_SAMPLES):
+                        fragment = samples[first:first + WAVE_SAMPLES]
+                        wave_min = min(wave_min, min(fragment) / 32768)
+                        wave_max = max(wave_max, max(fragment) / 32768)
+                        wave_index += 1
+                        if wave_index % wave_stride == 0:
+                            waveform.append(WaveformBin(
+                                start_seconds + (wave_index - wave_stride) * WAVE_SAMPLES / SAMPLE_RATE,
+                                start_seconds + wave_index * WAVE_SAMPLES / SAMPLE_RATE,
+                                wave_min, wave_max))
+                            wave_min, wave_max = 1.0, -1.0
+                            if len(waveform) >= MAX_WAVE_BINS:
+                                waveform = _coarsen_waveform(waveform)
+                                wave_stride *= 2
                     peak = max(peak, max(abs(value) for value in samples) / 32768)
+                    minimum = min(minimum, min(samples) / 32768)
+                    maximum = max(maximum, max(samples) / 32768)
                     energy += sum(value * value for value in samples) / (32768.0 ** 2)
                     count += len(samples)
                     if frame_index % max(1, stride // 2) == 0:
@@ -137,10 +195,12 @@ class AudioAnalyzer:
                         band_levels = [max(old, new) for old, new in zip(band_levels, spectrum)]
                     frame_index += 1
                     if frame_index % stride == 0:
-                        bins.append(AudioBin((frame_index - stride) * FRAME_SAMPLES / SAMPLE_RATE,
-                                             frame_index * FRAME_SAMPLES / SAMPLE_RATE,
-                                             peak, math.sqrt(energy / count), tuple(band_levels)))
+                        bins.append(AudioBin(start_seconds + (frame_index - stride) * FRAME_SAMPLES / SAMPLE_RATE,
+                                             start_seconds + frame_index * FRAME_SAMPLES / SAMPLE_RATE,
+                                             peak, math.sqrt(energy / count), tuple(band_levels),
+                                             minimum, maximum))
                         peak = energy = 0.0
+                        minimum, maximum = 1.0, -1.0
                         count = 0
                         band_levels = [MIN_DB] * BAND_COUNT
                         if len(bins) >= MAX_BINS:
@@ -156,19 +216,31 @@ class AudioAnalyzer:
                 if sys.byteorder != "little":
                     samples.byteswap()
                 if samples:
+                    for first in range(0, len(samples), WAVE_SAMPLES):
+                        fragment = samples[first:first + WAVE_SAMPLES]
+                        wave_min = min(wave_min, min(fragment) / 32768)
+                        wave_max = max(wave_max, max(fragment) / 32768)
+                        wave_index += 1
                     peak = max(peak, max(abs(value) for value in samples) / 32768)
+                    minimum = min(minimum, min(samples) / 32768)
+                    maximum = max(maximum, max(samples) / 32768)
                     energy += sum(value * value for value in samples) / (32768.0 ** 2)
                     count += len(samples)
             if count:
-                start = bins[-1].end if bins else 0.0
-                end = frame_index * FRAME_SAMPLES / SAMPLE_RATE + len(leftover) // 2 / SAMPLE_RATE
-                bins.append(AudioBin(start, end, peak, math.sqrt(energy / count), tuple(band_levels)))
+                start = bins[-1].end if bins else start_seconds
+                end = start_seconds + frame_index * FRAME_SAMPLES / SAMPLE_RATE + len(leftover) // 2 / SAMPLE_RATE
+                bins.append(AudioBin(start, end, peak, math.sqrt(energy / count),
+                                     tuple(band_levels), minimum, maximum))
+            if wave_min <= wave_max:
+                wave_start = waveform[-1].end if waveform else start_seconds
+                wave_end = start_seconds + (frame_index * FRAME_SAMPLES + len(leftover) // 2) / SAMPLE_RATE
+                waveform.append(WaveformBin(wave_start, wave_end, wave_min, wave_max))
             code = process.wait()
             if self._cancelled.is_set():
                 raise AnalysisCancelled()
             if code != 0 or not bins:
                 raise RuntimeError(f"无法解码音轨（FFmpeg 退出码 {code}，或音轨为空）")
-            return AudioAnalysis(bins[-1].end, tuple(bins))
+            return AudioAnalysis(bins[-1].end, tuple(bins), tuple(waveform))
         finally:
             with self._lock:
                 if self._process is process:
@@ -198,7 +270,23 @@ def _coarsen(bins: list[AudioBin]) -> list[AudioBin]:
         merged.append(AudioBin(first.start, second.end, max(first.peak, second.peak),
                                math.sqrt((first.rms ** 2 * first_length + second.rms ** 2 * second_length)
                                          / duration),
-                               tuple(max(a, b) for a, b in zip(first.bands, second.bands))))
+                               tuple(max(a, b) for a, b in zip(first.bands, second.bands)),
+                               min(first.minimum, second.minimum),
+                               max(first.maximum, second.maximum)))
+    return merged
+
+
+def _coarsen_waveform(bins: list[WaveformBin]) -> list[WaveformBin]:
+    merged = []
+    for index in range(0, len(bins), 2):
+        first = bins[index]
+        if index + 1 == len(bins):
+            merged.append(first)
+            break
+        second = bins[index + 1]
+        merged.append(WaveformBin(first.start, second.end,
+                                  min(first.minimum, second.minimum),
+                                  max(first.maximum, second.maximum)))
     return merged
 
 
@@ -253,8 +341,16 @@ def _spectrum(samples: array) -> tuple[float, ...]:
                 phase *= root
         width *= 2
     bands = [MIN_DB] * BAND_COUNT
+    seen = [False] * BAND_COUNT
     for index, band in enumerate(_FREQUENCY_BANDS):
         if band >= 0:
             level = 20 * math.log10(max(1e-8, abs(values[index]) * 4 / size))
             bands[band] = max(bands[band], min(0.0, level))
+            seen[band] = True
+    # Several low log bands are narrower than one FFT frequency step. Reuse
+    # the nearest measured bin instead of rendering unsupported bands as silence.
+    for band, observed in enumerate(seen):
+        if not observed:
+            level = 20 * math.log10(max(1e-8, abs(values[_NEAREST_FFT_BIN[band]]) * 4 / size))
+            bands[band] = min(0.0, level)
     return tuple(bands)

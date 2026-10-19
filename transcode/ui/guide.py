@@ -1,6 +1,6 @@
 """Offline parameter guide generated from the same method presets as the UI."""
 
-from .presets import METHOD_PRESETS
+from transcode.config.presets import METHOD_PRESETS
 
 
 # User-provided Windows full-build inventory (README.txt); runtime checks still apply.
@@ -75,9 +75,9 @@ def guide_markdown() -> str:
 | 统一输出目录 | 音频和视频都使用“输出”页的路径。导入时保存路径，之后修改只影响新任务；该页列出当前目录中的视频和音频文件 |
 | 视频 / 音频自动归档 | 在各自任务页打开“自动归档”后，新加入队列的任务在校验输出后比较大小：输出更小则在源目录替换源文件，输出不小于源文件则删除转码结果、保留源文件。不同容器采用正确的输出扩展名；目标已存在时另选名称，避免覆盖无关文件。关闭开关则输出留在统一目录，不改动源文件 |
 | 归档失败 | 若源文件在转码期间发生变化或文件操作失败，尽量保留源文件与已完成的输出，并在任务结果中给出原因 |
-| 对比与删除 | 输出页为有对应源文件的视频和已完成的音频提供对比；音频支持 S 独奏、波形/频谱切换、Ctrl + 滚轮缩放及同步频段差异热图。永久删除前会再次核对文件，运行中的任务和队列源文件受到保护 |
+| 对比与删除 | 输出页为有对应源文件的视频和已完成的音频提供对比；音频支持 S 独奏、在音轨或差异图上拖动游标定位、波形/频谱切换、Ctrl + 滚轮缩放及同步频段差异热图。永久删除前会再次核对文件，运行中的任务和队列源文件受到保护 |
 
-队列的源信息来自实际探测值；“建议”只针对单个选中视频和**当前界面参数**。其码率条件演算假设输出平均码率恰等于所选峰值，不能当作体积或画质保证。对比播放需要 QtMultimedia；音频图像分析需要 FFmpeg。频段热图以 32 kHz 单声道分析，显示 0–16 kHz 范围内相同时刻的频段电平绝对差，不是音质评分；AV1 播放能力取决于本机后端。
+队列的源信息来自实际探测值；“建议”只针对单个选中视频和**当前界面参数**。其码率条件演算假设输出平均码率恰等于所选峰值，不能当作体积或画质保证。对比播放需要 QtMultimedia；音频图像分析需要 FFmpeg。波形按真实正负振幅绘制，放大后会异步分析局部数据；频谱采用对数频率轴。频段热图以 32 kHz 单声道分析，显示 0–16 kHz 范围内相同时刻的频段电平绝对差，不是音质评分；AV1 播放能力取决于本机后端。
 
 参考：[FFmpeg 编码器文档](https://ffmpeg.org/ffmpeg-codecs.html) · [NVIDIA FFmpeg 指南](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.1/ffmpeg-with-nvidia-gpu/) · [Qt Multimedia](https://doc.qt.io/qt-6/qtmultimedia-index.html)。
 """

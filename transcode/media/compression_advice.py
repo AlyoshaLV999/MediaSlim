@@ -3,9 +3,9 @@
 import math
 from dataclasses import dataclass
 
-from .core import is_target_codec, parse_bitrate
-from .media_info import VideoInfo, format_media_size
-from .presets import METHOD_PRESETS
+from transcode.video.core import is_target_codec, parse_bitrate
+from transcode.media.info import VideoInfo, format_media_size
+from transcode.config.presets import METHOD_PRESETS
 
 
 @dataclass(frozen=True)

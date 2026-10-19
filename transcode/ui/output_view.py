@@ -10,8 +10,8 @@ from PySide6.QtWidgets import (
     QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from .audio_core import AUDIO_EXTENSIONS
-from .core import VIDEO_EXTENSIONS, format_size
+from transcode.audio.core import AUDIO_EXTENSIONS
+from transcode.video.core import VIDEO_EXTENSIONS, format_size
 
 OUTPUT_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 
