@@ -39,7 +39,8 @@ except ImportError as error:
             super().__init__()
             self.source_path: Path | None = None
             self.output_path: Path | None = None
-            self.status = QLabel("视频对比需要完整的 PySide6 QtMultimedia 组件。")
+            self.is_audio = False
+            self.status = QLabel("音视频对比需要完整的 PySide6 QtMultimedia 组件。")
             self.status.setWordWrap(True)
             self.fullscreen_button = QPushButton("全屏不可用")
             self.fullscreen_button.setEnabled(False)
@@ -48,7 +49,7 @@ except ImportError as error:
             layout.addStretch()
 
         def load_pair(self, source: Path, output: Path, fps: float | None = None) -> None:
-            self.status.setText("视频对比需要完整的 PySide6 QtMultimedia 组件。")
+            self.status.setText("音视频对比需要完整的 PySide6 QtMultimedia 组件。")
 
         def pause(self) -> None:
             pass
@@ -410,7 +411,7 @@ class MainWindow(QMainWindow):
         tasks_button = QPushButton("视频队列")
         audio_button = QPushButton("音频任务")
         output_button = QPushButton("输出")
-        compare_button = QPushButton("视频对比")
+        compare_button = QPushButton("音视频对比")
         settings_button = QPushButton("设置与日志")
         guide_button = QPushButton("参数指南")
         tasks_button.setCheckable(True)
@@ -457,7 +458,8 @@ class MainWindow(QMainWindow):
         self.audio_panel.status_message.connect(self.statusBar().showMessage)
         self.audio_panel.sources_changed.connect(self._sync_output_sources)
         self.audio_panel.activity_changed.connect(self._sync_output_busy)
-        self.audio_panel.output_changed.connect(self.output_panel.schedule_refresh)
+        self.audio_panel.output_changed.connect(self._refresh_comparison_pairs)
+        self.audio_panel.queue_changed.connect(self._refresh_comparison_pairs)
         self.pages.addWidget(self.audio_panel)
         escape = QShortcut(QKeySequence("Escape"), self)
         escape.activated.connect(self._leave_compare_fullscreen)
@@ -812,7 +814,7 @@ class MainWindow(QMainWindow):
     def _release_comparison_file(self, path: Path) -> None:
         if self.compare_panel.output_path == path:
             self.compare_panel.clear()
-            self.compare_panel.status.setText("对比文件已关闭，请重新选择一组视频。")
+            self.compare_panel.status.setText("对比文件已关闭，请重新选择一组文件。")
 
     def _refresh_comparison_pairs(self) -> None:
         pairs: dict[Path, Path] = {}
@@ -824,17 +826,30 @@ class MainWindow(QMainWindow):
             if (isinstance(output, Path) and output.is_file() and task.source.is_file()
                     and output != task.source):
                 pairs[output] = task.source
+        for task in self.audio_panel.tasks:
+            if (task.output is not None and task.status == "已完成" and
+                    task.output.is_file() and task.source.is_file() and
+                    task.output != task.source):
+                pairs[task.output] = task.source
+        if (self.compare_panel.is_audio and self.compare_panel.output_path is not None and
+                pairs.get(self.compare_panel.output_path) != self.compare_panel.source_path):
+            self.compare_panel.clear()
+            self.compare_panel.status.setText("音频任务已变更，对比播放已关闭。")
         self.output_panel.set_pairs(pairs if COMPARE_AVAILABLE else {})
 
     def _open_comparison(self, source: Path, output: Path) -> None:
-        task = next((item for item in self.tasks if item.source == source and
-                     item.result and output in (item.result.get("output"),
-                                                item.result.get("archived_to"))), None)
-        if not task or not source.is_file() or not output.is_file():
-            self.statusBar().showMessage("原视频或转换后视频已不存在，请刷新输出页")
+        video_task = next((item for item in self.tasks if item.source == source and
+                           item.result and output in (item.result.get("output"),
+                                                      item.result.get("archived_to"))), None)
+        audio_task = next((item for item in self.audio_panel.tasks if
+                           item.source == source and item.output == output and
+                           item.status == "已完成"), None)
+        if (not (video_task or audio_task) or not source.is_file() or not output.is_file()
+                or not COMPARE_AVAILABLE):
+            self.statusBar().showMessage("源文件或转换后文件已不存在，请刷新输出页")
             self._refresh_comparison_pairs()
             return
-        self.compare_panel.load_pair(source, output, task.media.fps)
+        self.compare_panel.load_pair(source, output, video_task.media.fps if video_task else None)
         self.pages.setCurrentIndex(2)
 
     def _toggle_compare_fullscreen(self) -> None:

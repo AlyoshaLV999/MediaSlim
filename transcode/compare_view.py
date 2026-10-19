@@ -1,19 +1,27 @@
-"""Synchronized, seekable side-by-side playback for a source and its output."""
+"""Synchronized video and audio comparison of a source and its output."""
 
+import logging
 import math
 from collections import deque
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
-    QHBoxLayout, QLabel, QPushButton, QSlider, QSplitter, QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QPushButton, QScrollBar, QSlider, QSplitter, QVBoxLayout, QWidget,
+)
+
+from .audio_core import AUDIO_EXTENSIONS
+from .audio_plot import AudioPlot
+from .audio_visualization import (
+    AnalysisCancelled, AudioAnalyzer, AudioAnalysis, BAND_COUNT, spectral_difference,
 )
 
 
 SYNC_TOLERANCE_MS = 120
 SYNC_INTERVAL_MS = 250
+LOG = logging.getLogger(__name__)
 
 
 def _clock(milliseconds: int) -> str:
@@ -21,6 +29,41 @@ def _clock(milliseconds: int) -> str:
     hours, remainder = divmod(seconds, 3600)
     minutes, seconds = divmod(remainder, 60)
     return f"{hours:d}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes:02d}:{seconds:02d}"
+
+
+class AudioAnalysisThread(QThread):
+    """Decode sequentially in the background; cancellation kills the active FFmpeg."""
+
+    ready = Signal(object, object)
+    failed = Signal(str)
+    progress = Signal(str)
+
+    def __init__(self, source: Path, output: Path) -> None:
+        super().__init__()
+        self.paths = (source, output)
+        self.analyzer = AudioAnalyzer()
+
+    def cancel(self) -> None:
+        self.requestInterruption()
+        self.analyzer.cancel()
+
+    def run(self) -> None:
+        try:
+            results = []
+            for path in self.paths:
+                self.progress.emit(f"正在分析：{path.name}")
+                results.append(self.analyzer.analyze(
+                    path, lambda seconds, name=path.name:
+                    self.progress.emit(f"正在分析：{name}，已处理 {_clock(int(seconds * 1000))}")
+                ))
+            if not self.isInterruptionRequested():
+                self.ready.emit(*results)
+        except AnalysisCancelled:
+            return
+        except (OSError, RuntimeError, ValueError) as error:
+            LOG.warning("Audio comparison analysis failed for %s: %s", self.paths, error)
+            if not self.isInterruptionRequested():
+                self.failed.emit(str(error))
 
 
 class ComparePanel(QWidget):
@@ -39,11 +82,18 @@ class ComparePanel(QWidget):
         self.last_frame_start_us = -1
         self.last_frame_end_us = -1
         self.recent_frame_times: deque[int] = deque(maxlen=240)
+        self.is_audio = False
+        self._analysis_worker: AudioAnalysisThread | None = None
+        self._analysis_workers: set[AudioAnalysisThread] = set()
+        self._view_duration = 0.0
+        self._view_start = 0.0
+        self._view_span = 1.0
+        self._follow_playhead = True
         layout = QVBoxLayout(self)
         layout.setSpacing(8)
-        title = QLabel("视频对比")
-        title.setStyleSheet("font-size: 18px; font-weight: 650;")
-        layout.addWidget(title)
+        self.title = QLabel("音视频对比")
+        self.title.setStyleSheet("font-size: 18px; font-weight: 650;")
+        layout.addWidget(self.title)
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.source_player = QMediaPlayer(self)
         self.output_player = QMediaPlayer(self)
@@ -55,6 +105,30 @@ class ComparePanel(QWidget):
         self.source_video = self._video_pane("原视频", self.source_player)
         self.output_video = self._video_pane("转换后", self.output_player)
         layout.addWidget(self.splitter, 1)
+        self.audio_host = QWidget()
+        audio_layout = QVBoxLayout(self.audio_host)
+        audio_layout.setContentsMargins(0, 0, 0, 0)
+        audio_layout.setSpacing(8)
+        self.source_solo, self.source_plot = self._audio_track(audio_layout, "原音频")
+        self.output_solo, self.output_plot = self._audio_track(audio_layout, "转换后")
+        self.source_solo.clicked.connect(lambda: self._select_solo(True))
+        self.output_solo.clicked.connect(lambda: self._select_solo(False))
+        difference_row = QHBoxLayout()
+        difference_row.setSpacing(8)
+        difference_label = QLabel("频段差异\n绝对值 / dB")
+        difference_label.setFixedWidth(168)
+        difference_label.setToolTip("同一时间和频段的能量级差；越亮表示差异越大。不是音质评分。")
+        difference_row.addWidget(difference_label)
+        self.difference_plot = AudioPlot(difference=True)
+        difference_row.addWidget(self.difference_plot, 1)
+        audio_layout.addLayout(difference_row, 1)
+        self.audio_scroll = QScrollBar(Qt.Orientation.Horizontal)
+        self.audio_scroll.valueChanged.connect(self._scroll_audio)
+        audio_layout.addWidget(self.audio_scroll)
+        self.audio_host.hide()
+        layout.addWidget(self.audio_host, 1)
+        for plot in (self.source_plot, self.output_plot, self.difference_plot):
+            plot.zoom_requested.connect(self._zoom_audio)
         self.source_video.videoSink().videoFrameChanged.connect(self._source_frame)
         self.source_player.positionChanged.connect(self._position_changed)
         self.source_player.durationChanged.connect(self._durations_changed)
@@ -81,6 +155,10 @@ class ComparePanel(QWidget):
         self.previous_button = QPushButton("◀ 上一帧")
         self.next_button = QPushButton("下一帧 ▶")
         self.layout_button = QPushButton("上下布局")
+        self.mode_button = QPushButton("▥ 显示频谱")
+        self.mode_button.setToolTip("在音频波形和频谱之间切换；下方始终显示频段差异")
+        self.mode_button.clicked.connect(self._toggle_audio_mode)
+        self.mode_button.hide()
         self.fullscreen_button = QPushButton("⛶ 全屏")
         self.time_label = QLabel("00:00 / 00:00")
         self.play_button.clicked.connect(self.toggle_play)
@@ -90,7 +168,8 @@ class ComparePanel(QWidget):
         self.layout_button.clicked.connect(self.toggle_layout)
         self.fullscreen_button.clicked.connect(self.fullscreen_requested.emit)
         for widget in (self.play_button, self.previous_button, self.next_button,
-                       self.layout_button, self.fullscreen_button, self.time_label):
+                       self.layout_button, self.mode_button, self.fullscreen_button,
+                       self.time_label):
             controls.addWidget(widget)
         controls.addStretch()
         layout.addLayout(controls)
@@ -101,6 +180,31 @@ class ComparePanel(QWidget):
         self.timer.setInterval(SYNC_INTERVAL_MS)
         self.timer.timeout.connect(self._synchronize)
         self._update_seek_controls()
+
+    def _audio_track(self, layout: QVBoxLayout, heading: str) -> tuple[QPushButton, AudioPlot]:
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        label_box = QWidget()
+        label_layout = QVBoxLayout(label_box)
+        label_layout.setContentsMargins(0, 0, 0, 0)
+        label_layout.setSpacing(4)
+        label = QLabel(heading)
+        label.setObjectName("source_audio_name" if heading == "原音频" else "output_audio_name")
+        label.setWordWrap(True)
+        label.setToolTip(heading)
+        solo = QPushButton("S")
+        solo.setCheckable(True)
+        solo.setFixedWidth(40)
+        solo.setToolTip(f"独奏{heading}；两个播放器仍使用同一时间轴")
+        solo.setAccessibleName(f"独奏{heading}")
+        label_layout.addWidget(label)
+        label_layout.addWidget(solo, 0, Qt.AlignmentFlag.AlignLeft)
+        row.addWidget(label_box)
+        label_box.setFixedWidth(168)
+        plot = AudioPlot()
+        row.addWidget(plot, 1)
+        layout.addLayout(row, 1)
+        return solo, plot
 
     def _video_pane(self, heading: str, player: QMediaPlayer) -> QVideoWidget:
         host = QWidget()
@@ -117,25 +221,123 @@ class ComparePanel(QWidget):
         return video
 
     def load_pair(self, source: Path, output: Path, fps: float | None = None) -> None:
-        """Load a verified pair; only source audio is audible to avoid doubling."""
+        """Load a verified pair; start audio analysis without blocking playback."""
         self.clear()
         if (source == output or not source.is_file() or not output.is_file()):
             self.status.setText("源文件或输出文件不存在，无法对比。")
             return
+        self.is_audio = (source.suffix.lower() in AUDIO_EXTENSIONS and
+                         output.suffix.lower() in AUDIO_EXTENSIONS)
+        self.splitter.setVisible(not self.is_audio)
+        self.audio_host.setVisible(self.is_audio)
+        self.mode_button.setVisible(self.is_audio)
+        for button in (self.previous_button, self.next_button, self.layout_button):
+            button.setVisible(not self.is_audio)
         self.source_path, self.output_path = source, output
         self.frame_interval_ms = (max(1, round(1000 / fps)) if fps and
                                   math.isfinite(fps) and 0 < fps <= 240 else 33)
         self.source_player.setSource(QUrl.fromLocalFile(str(source)))
         self.output_player.setSource(QUrl.fromLocalFile(str(output)))
-        self.status.setText(
-            f"原视频：{source.name}　|　转换后：{output.name}。仅播放原视频音轨；逐帧定位依赖媒体后端。"
-        )
+        if self.is_audio:
+            for name, path in (("source_audio_name", source), ("output_audio_name", output)):
+                label = self.audio_host.findChild(QLabel, name)
+                label.setText(path.name)
+                label.setToolTip(str(path))
+            self._select_solo(True)
+            self.status.setText("正在提取波形与频谱… 按 S 独奏一条轨道，Ctrl + 滚轮缩放；下方显示时间对齐的频段能量差。")
+            worker = AudioAnalysisThread(source, output)
+            self._analysis_workers.add(worker)
+            self._analysis_worker = worker
+            worker.ready.connect(lambda original, converted, task=worker:
+                                 self._audio_ready(task, original, converted))
+            worker.failed.connect(lambda message, task=worker: self._audio_failed(task, message))
+            worker.progress.connect(lambda message, task=worker:
+                                    self._audio_progress(task, message))
+            worker.finished.connect(lambda task=worker: self._analysis_finished(task))
+            worker.start()
+        else:
+            self.status.setText(
+                f"原视频：{source.name}　|　转换后：{output.name}。仅播放原视频音轨；逐帧定位依赖媒体后端。"
+            )
         self.play_button.setEnabled(True)
         self._update_seek_controls()
+
+    def _analysis_finished(self, worker: AudioAnalysisThread) -> None:
+        self._analysis_workers.discard(worker)
+        if self._analysis_worker is worker:
+            self._analysis_worker = None
+        worker.deleteLater()
+
+    def _audio_ready(self, worker: AudioAnalysisThread, source: AudioAnalysis,
+                     output: AudioAnalysis) -> None:
+        if worker is not self._analysis_worker or not self.is_audio:
+            return
+        self.source_plot.analysis = source
+        self.output_plot.analysis = output
+        self.difference_plot.analysis = spectral_difference(source, output)
+        self._view_duration = max(source.duration, output.duration)
+        self._view_start, self._view_span = 0.0, max(0.1, self._view_duration)
+        self._update_audio_view()
+        overlap = min(source.duration, output.duration)
+        self.status.setText(
+            f"已对齐分析 {overlap:.1f} 秒。差异热图：逐时间片比较 {BAND_COUNT} 个频段的绝对电平差；"
+            "蓝绿较接近，暖色差异较大。不同长度的尾段没有可比样本。"
+        )
+
+    def _audio_failed(self, worker: AudioAnalysisThread, message: str) -> None:
+        if worker is self._analysis_worker:
+            self.status.setText(f"音频图像分析失败：{message}；仍可使用统一播放控件对比。")
+
+    def _audio_progress(self, worker: AudioAnalysisThread, message: str) -> None:
+        if worker is self._analysis_worker:
+            self.status.setText(message)
+
+    def _select_solo(self, source: bool) -> None:
+        """Exactly one track stays audible; both media players keep running."""
+        self.source_solo.setChecked(source)
+        self.output_solo.setChecked(not source)
+        self.source_audio.setMuted(not source)
+        self.output_audio.setMuted(source)
+
+    def _toggle_audio_mode(self) -> None:
+        spectrum = not self.source_plot.spectrum
+        for plot in (self.source_plot, self.output_plot):
+            plot.spectrum = spectrum
+            plot.update()
+        self.mode_button.setText("∿ 显示波形" if spectrum else "▥ 显示频谱")
+
+    def _scroll_audio(self, position: int) -> None:
+        self._follow_playhead = False
+        self._view_start = position / 1000
+        self._update_audio_view()
+
+    def _zoom_audio(self, fraction: float, steps: float) -> None:
+        if not self._view_duration:
+            return
+        self._follow_playhead = False
+        anchor = self._view_start + fraction * self._view_span
+        span = max(0.1, min(self._view_duration, self._view_span * 0.8 ** steps))
+        self._view_span = span
+        self._view_start = max(0.0, min(anchor - fraction * span, self._view_duration - span))
+        self._update_audio_view()
+
+    def _update_audio_view(self) -> None:
+        max_start = max(0, round((self._view_duration - self._view_span) * 1000))
+        self.audio_scroll.blockSignals(True)
+        self.audio_scroll.setRange(0, max_start)
+        self.audio_scroll.setPageStep(max(1, round(self._view_span * 1000)))
+        self.audio_scroll.setValue(min(max_start, round(self._view_start * 1000)))
+        self.audio_scroll.blockSignals(False)
+        for plot in (self.source_plot, self.output_plot, self.difference_plot):
+            plot.set_timeline(self._view_start, self._view_span,
+                              self.source_player.position() / 1000)
 
     def clear(self) -> None:
         """Release both media handles when the comparison is replaced or closed."""
         self.pause()
+        if self._analysis_worker:
+            self._analysis_worker.cancel()
+            self._analysis_worker = None
         self.source_player.stop()
         self.output_player.stop()
         self.source_player.setSource(QUrl())
@@ -145,6 +347,13 @@ class ComparePanel(QWidget):
         self.requested_position = None
         self.last_frame_start_us = self.last_frame_end_us = -1
         self.recent_frame_times.clear()
+        self.is_audio = False
+        self._view_duration = 0.0
+        self._follow_playhead = True
+        for plot in (self.source_plot, self.output_plot, self.difference_plot):
+            plot.analysis = None
+            plot.update()
+        self._select_solo(True)
         self.slider.setRange(0, 0)
         self.time_label.setText("00:00 / 00:00")
         self.play_button.setEnabled(False)
@@ -164,6 +373,7 @@ class ComparePanel(QWidget):
         else:
             if self.duration_ms and self.source_player.position() >= self.duration_ms - 80:
                 self.seek(0)
+            self._follow_playhead = True
             self.output_player.setPosition(self.source_player.position())
             self.source_player.play()
             self.output_player.play()
@@ -176,6 +386,7 @@ class ComparePanel(QWidget):
             return
         upper = self.duration_ms or max(self.source_player.duration(), self.output_player.duration(), 0)
         target = max(0, min(int(position), upper))
+        self._follow_playhead = True
         self.requested_position = target
         self.source_player.setPosition(target)
         self.output_player.setPosition(target)
@@ -221,8 +432,8 @@ class ComparePanel(QWidget):
     def _update_seek_controls(self, *_args) -> None:
         available = self._can_seek()
         self.slider.setEnabled(available)
-        self.previous_button.setEnabled(available)
-        self.next_button.setEnabled(available)
+        self.previous_button.setEnabled(available and not self.is_audio)
+        self.next_button.setEnabled(available and not self.is_audio)
 
     def _durations_changed(self, *_args) -> None:
         durations = [player.duration() for player in (self.source_player, self.output_player)]
@@ -236,6 +447,13 @@ class ComparePanel(QWidget):
             self.time_label.setText(f"{_clock(position)} / {_clock(self.duration_ms)}")
         if self.requested_position is not None and abs(position - self.requested_position) <= 5:
             self.requested_position = None
+        if self.is_audio and self._view_duration:
+            seconds = position / 1000
+            if (self._follow_playhead and seconds > self._view_start + self._view_span
+                    and seconds <= self._view_duration):
+                self._view_start = min(seconds - self._view_span * 0.1,
+                                       max(0.0, self._view_duration - self._view_span))
+            self._update_audio_view()
 
     def _start_drag(self) -> None:
         self.dragging = True
@@ -272,3 +490,8 @@ class ComparePanel(QWidget):
 
     def shutdown(self) -> None:
         self.clear()
+        for worker in tuple(self._analysis_workers):
+            worker.cancel()
+        for worker in tuple(self._analysis_workers):
+            if not worker.wait(12000):
+                LOG.error("Audio analyzer failed to stop promptly for %s", worker.paths)

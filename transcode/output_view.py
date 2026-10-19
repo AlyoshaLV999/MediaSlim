@@ -162,9 +162,11 @@ class OutputPanel(QWidget):
             self.table.setItem(row, 0, title)
             self.table.setItem(row, 1, QTableWidgetItem(format_size(size)))
             source = self.pairs.get(path)
-            if path.suffix.lower() in VIDEO_EXTENSIONS and source and source.is_file() and path.is_file():
+            if (path.suffix.lower() in OUTPUT_EXTENSIONS and source and
+                    source.suffix.lower() in OUTPUT_EXTENSIONS and
+                    source.is_file() and path.is_file()):
                 compare = QPushButton("对比")
-                compare.setToolTip(f"并排播放原视频 {source.name} 与 {path.name}")
+                compare.setToolTip(f"同步对比 {source.name} 与 {path.name}")
                 compare.setEnabled(not self.busy)
                 compare.clicked.connect(
                     lambda _checked=False, original=source, result=path:
