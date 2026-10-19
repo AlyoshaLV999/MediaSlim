@@ -67,9 +67,10 @@ from .process import ProcessControl, transcode_video
 from .presets import METHOD_PRESETS
 from .guide import REFERENCE_FFMPEG_VERSION, guide_markdown
 from .output_view import OutputPanel
+from .parallel_controls import parallelism_controls
 from .queue_outcome import QueueOutcomeWidget
 from .queue_state import load_queue, media_fields, save_queue, saved_result
-from .resume import checkpoint_directory, checkpoint_progress, discard_checkpoint
+from .resume import checkpoint_directory, checkpoint_progress, checkpoint_media_seconds, discard_checkpoint
 from .video_cell import VideoCellDelegate
 from .settings import data_directory, export_log, load_settings, save_settings, setup_logging
 
@@ -176,28 +177,32 @@ class TaskThread(QThread):
 
     def run(self) -> None:
         task = self.task
+        initial_media_seconds = 0.0
+
+        def progress(value: float | None, media_seconds: float, elapsed: float,
+                     output_bitrate: float) -> None:
+            processed = max(0.0, media_seconds - initial_media_seconds)
+            speed = processed / elapsed if elapsed > 0 else 0.0
+            duration = task.media.duration_seconds
+            remaining = ((duration - media_seconds) / speed
+                         if duration and duration > media_seconds and speed > 0 else -1.0)
+            self.progress_changed.emit(task.identifier,
+                                       -1 if value is None else int(value),
+                                       elapsed, speed, remaining, output_bitrate)
+
         try:
             if self.archive_only:
                 assert task.result is not None
                 result = archive_transcoded_videos([dict(task.result)], task.preserve_source)[0]
             else:
+                initial_media_seconds = checkpoint_media_seconds("video", task.identifier)
                 ensure_tools(task.codec, task.encoder)
                 source_stat = task.source.stat()
                 task.output_dir.mkdir(parents=True, exist_ok=True)
                 result = transcode_video(
                     task.source, task.codec, task.crf, task.preset, task.fps,
                     task.max_bitrate, task.output_dir, "force", False, 0.03,
-                    progress_callback=lambda value, media_seconds, elapsed, output_bitrate: self.progress_changed.emit(
-                        task.identifier,
-                        -1 if value is None else int(value),
-                        elapsed,
-                        max(0.0, media_seconds / elapsed),
-                        max(0.0, (task.media.duration_seconds - media_seconds)
-                            / (media_seconds / elapsed)) if media_seconds > 0 and
-                            task.media.duration_seconds and
-                            task.media.duration_seconds > media_seconds else -1.0,
-                        output_bitrate,
-                    ), control=self.control, encoder=task.encoder,
+                    progress_callback=progress, control=self.control, encoder=task.encoder,
                     checkpoint_id=task.identifier,
                 )
                 result["source_identity"] = (
@@ -355,6 +360,8 @@ class MainWindow(QMainWindow):
                     if source in self.task_ids:
                         continue
                     status = record.get("status")
+                    if status in {"已归档", "已跳过"}:
+                        continue
                     if status not in FINISHED | {"待开始", "已暂停"}:
                         status = "已暂停"
                     restored_result = saved_result(record.get("result"))
@@ -388,6 +395,8 @@ class MainWindow(QMainWindow):
         self._refresh_comparison_pairs()
         if self.tasks or self.audio_panel.tasks:
             self.statusBar().showMessage("已恢复音视频任务队列；点击开始可续做未完成的转换")
+        if len(self.tasks) + len(self.audio_panel.tasks) < len(video) + len(audio):
+            self._queue_changed()
 
     def _build_ui(self) -> None:
         host = QWidget()
@@ -514,8 +523,6 @@ class MainWindow(QMainWindow):
         self.max_parallel_tasks = QSpinBox()
         self.max_parallel_tasks.setRange(1, 16)
         self.max_parallel_tasks.setValue(1)
-        self.max_parallel_tasks.setSuffix(" 个")
-        self.max_parallel_tasks.setFixedWidth(78)
         self.max_parallel_tasks.setToolTip("最多同时运行的视频转码或归档任务；默认 1 个")
         self.max_parallel_tasks.setAccessibleName("视频队列最大并发数")
         self.add_file.clicked.connect(self._choose_files)
@@ -523,7 +530,7 @@ class MainWindow(QMainWindow):
         self.skip_matching.toggled.connect(self._set_skip_matching_codec)
         for widget in (self.add_file, self.add_folder, self.recursive,
                        self.skip_matching, self.auto_archive, QLabel("最大并发数"),
-                       self.max_parallel_tasks):
+                       parallelism_controls(self.max_parallel_tasks)):
             source_row.addWidget(widget)
         source_row.addStretch()
         layout.addLayout(source_row)
@@ -1170,7 +1177,7 @@ class MainWindow(QMainWindow):
     def _skip_matching_tasks(self, candidates: list[Task]) -> int:
         """Mark only idle same-codec tasks skipped; never interrupt active work."""
         skipped = 0
-        for task in candidates:
+        for task in list(candidates):
             if self._can_skip_codec(task):
                 task.ready = False
                 task.status = "已跳过"
@@ -1179,6 +1186,7 @@ class MainWindow(QMainWindow):
                     "message": f"源编码 {task.media.codec} 与目标编码相同，按队列操作跳过",
                 }
                 self._update_row(task)
+                self._remove_task(task)
                 skipped += 1
         if skipped:
             self.statusBar().showMessage(f"已跳过 {skipped} 个与目标编码相同的待处理任务")
@@ -1191,7 +1199,7 @@ class MainWindow(QMainWindow):
         self._schedule()
 
     def _start_everything(self) -> None:
-        for task in self.tasks:
+        for task in list(self.tasks):
             self._queue_or_resume(task)
         self._schedule()
 
@@ -1325,6 +1333,8 @@ class MainWindow(QMainWindow):
         if self.active.get(worker.task.identifier) is worker:
             del self.active[worker.task.identifier]
         worker.deleteLater()
+        if worker.task.status in {"已归档", "已跳过"}:
+            self._remove_task(worker.task)
         self._sync_output_busy()
         self._refresh_actions()
         QTimer.singleShot(0, self._schedule)

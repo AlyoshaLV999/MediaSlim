@@ -38,24 +38,37 @@ def discard_checkpoint(kind: str, identifier: str) -> None:
 
 def checkpoint_progress(kind: str, identifier: str) -> int:
     """Return the last committed percentage for display, without trusting incomplete fragments."""
+    position, duration = _checkpoint_position(kind, identifier)
+    return min(99, int(position / duration * 100)) if duration else 0
+
+
+def checkpoint_media_seconds(kind: str, identifier: str) -> float:
+    """Return committed media position, excluding incompatible legacy audio chunks."""
+    return _checkpoint_position(kind, identifier)[0]
+
+
+def _checkpoint_position(kind: str, identifier: str) -> tuple[float, float]:
+    """Read the verified committed position and duration in one manifest pass."""
     try:
         manifest = json.loads((checkpoint_directory(kind, identifier) / "state.json").read_text(encoding="utf-8"))
         saved_options = manifest.get("options")
         if (kind == "audio" and str(manifest.get("source", "")).lower().endswith(".aac")
                 and isinstance(saved_options, dict)
                 and saved_options.get("seek_source") != "indexed_aac"):
-            return 0  # Legacy raw-AAC segments must be rebuilt with accurate seeking.
+            return 0.0, 0.0  # Legacy raw-AAC segments must be rebuilt with accurate seeking.
         if (kind == "audio" and isinstance(saved_options, dict)
                 and saved_options.get("format_key") in {"mp3", "aac"}
                 and saved_options.get("segment_codec") != "flac"):
-            return 0  # Legacy encoded chunks accumulate encoder padding.
+            return 0.0, 0.0  # Legacy encoded chunks accumulate encoder padding.
         count = manifest["completed"]
         duration = manifest["duration"]
-        if isinstance(count, int) and not isinstance(count, bool) and isinstance(duration, (int, float)) and duration > 0:
-            return min(99, int(min(count * SEGMENT_SECONDS, duration) / duration * 100))
+        if (isinstance(count, int) and not isinstance(count, bool) and count >= 0
+                and isinstance(duration, (int, float)) and math.isfinite(duration) and duration > 0
+                and count <= math.ceil(duration / SEGMENT_SECONDS)):
+            return min(count * SEGMENT_SECONDS, duration), duration
     except (OSError, ValueError, KeyError, TypeError):
         pass
-    return 0
+    return 0.0, 0.0
 
 
 def _atomic_json(path: Path, value: dict) -> None:
@@ -144,7 +157,9 @@ def _manifest(kind: str, identifier: str, source: Path, options: dict,
             can_rebuild_audio = (
                 kind == "audio" and isinstance(old_options, dict)
                 and {"format_key", "sample_rate", "bitrate_kbps", "source_identity"} <= old_options.keys()
-                and bool(missing_keys) and missing_keys <= {"seek_source", "segment_codec"}
+                and bool(missing_keys) and missing_keys <= {
+                    "seek_source", "segment_codec", "effective_bitrate_bps"
+                }
                 and ("seek_source" not in missing_keys or options.get("seek_source") == "indexed_aac")
                 and ("segment_codec" not in missing_keys or options.get("segment_codec") == "flac")
                 and old_options == {key: value for key, value in options.items() if key in old_options}
@@ -201,12 +216,16 @@ def run_segmented(
         segment = directory / f"{index:06d}{extension}"
         partial = directory / f"{index:06d}.partial{extension}"
         partial.unlink(missing_ok=True)
+        segment_elapsed = 0.0
+        attempt_elapsed = 0.0
 
         def report(_percent: float | None, seconds: float, elapsed: float, bitrate: float) -> None:
+            nonlocal attempt_elapsed
+            attempt_elapsed = max(attempt_elapsed, elapsed)
             if progress:
                 position = min(start + seconds, duration)
                 progress(min(99.0, position / duration * 100), position,
-                         max(0.001, elapsed_before + elapsed), bitrate)
+                         max(0.001, elapsed_before + segment_elapsed + elapsed), bitrate)
 
         try:
             result = run_ffmpeg_with_progress(
@@ -218,6 +237,8 @@ def run_segmented(
                     and not verify_segment(partial, length) and fallback_command is not None):
                 LOG.warning("Fast seek produced an invalid %s segment %s; retrying with accurate seek", kind, index)
                 partial.unlink()
+                segment_elapsed += attempt_elapsed
+                attempt_elapsed = 0.0
                 result = run_ffmpeg_with_progress(
                     fallback_command(start, length, partial), length, report, control,
                 )
@@ -230,6 +251,7 @@ def run_segmented(
             if _identity(source) != options["source_identity"]:
                 raise RuntimeError("转换期间源文件发生变化；已保留检查点供排查")
             partial.replace(segment)
+            segment_elapsed += attempt_elapsed
             _atomic_json(directory / "state.json", {
                 "version": 1, "source": str(source.resolve()),
                 "identity": options["source_identity"], "options": options,
@@ -237,10 +259,10 @@ def run_segmented(
             })
             if progress:
                 progress(min(99.0, (start + length) / duration * 100),
-                         start + length, max(0.001, elapsed_before + length), 0.0)
+                         start + length, max(0.001, elapsed_before + segment_elapsed), 0.0)
         finally:
             partial.unlink(missing_ok=True)
-        elapsed_before += length
+        elapsed_before += segment_elapsed
 
     if control and control.cancel_requested.is_set():
         raise UserCancelled("任务已停止，已完成的分段已保留")

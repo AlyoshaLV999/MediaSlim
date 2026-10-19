@@ -133,6 +133,25 @@ class AudioOptions:
         return fmt
 
 
+def effective_audio_bitrate_bps(options: AudioOptions, info: AudioInfo) -> int | None:
+    """Cap a lossy target at the measured source rate within encoder limits.
+
+    Unknown source rates retain the requested target. A format's supported
+    minimum takes precedence when the source rate is below that minimum.
+    """
+    if not options.validate().lossy:
+        return None
+    minimum, maximum = audio_bitrate_bounds(options.format_key)
+    target = options.bitrate_kbps
+    if target is None:
+        raise ValueError("有损音频格式需要目标码率")
+    requested = target * 1000
+    source = info.bitrate_bps
+    if isinstance(source, int) and not isinstance(source, bool) and source > 0:
+        requested = min(requested, source)
+    return max(minimum * 1000, min(maximum * 1000, requested))
+
+
 def _positive_number(value: object) -> float | None:
     try:
         number = float(value)
@@ -384,7 +403,7 @@ def _audio_command(source: Path, options: AudioOptions, info: AudioInfo,
     elif options.format_key == "ogg" and info.sample_rate not in FORMAT_SAMPLE_RATES["ogg"]:
         command += ["-ar", "48000"]
     if fmt.lossy and not lossless_segment:
-        command += ["-b:a", f"{options.bitrate_kbps}k"]
+        command += ["-b:a", str(effective_audio_bitrate_bps(options, info))]
     return command + ["-progress", "pipe:1", "-f", muxer, str(output)]
 
 
@@ -411,6 +430,11 @@ def _transcode_audio_resumable(source: Path, options: AudioOptions, info: AudioI
     joined = directory / f"joined{fmt.extension}"
     fingerprint = {"format_key": options.format_key, "sample_rate": options.sample_rate,
                    "bitrate_kbps": options.bitrate_kbps, "source_identity": identity}
+    effective_bitrate = effective_audio_bitrate_bps(options, info)
+    if effective_bitrate is not None and effective_bitrate != options.bitrate_kbps * 1000:
+        # Older checkpoints used the requested rate. Rebuild their chunks when
+        # the source-rate cap changes the actual encoder settings.
+        fingerprint["effective_bitrate_bps"] = effective_bitrate
     if encoding_source != source:
         fingerprint["seek_source"] = "indexed_aac"
     lossless_segments = options.format_key in {"mp3", "aac"}

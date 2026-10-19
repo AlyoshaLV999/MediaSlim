@@ -121,7 +121,9 @@ class QueueOutcomeWidget(QStackedWidget):
         result_layout.addStretch()
         self.addWidget(result_page)
 
-    def show_progress(self, task: ProgressData) -> None:
+    def show_progress(self, task: ProgressData, *,
+                      audio_projection_bps: float | None = None,
+                      audio_estimate_note: str = "") -> None:
         """Show progress and two stable lines; retain complete metrics in tooltips."""
         progress = max(0, min(task.progress, 100))
         if self.progress_bar.value() != progress:
@@ -142,24 +144,57 @@ class QueueOutcomeWidget(QStackedWidget):
                 f"剩余 {remaining}  ·  速度 {speed}  ·  已用 {_duration(elapsed)}"
             )
             bitrate = task.output_bitrate_bps
-            if math.isfinite(bitrate) and bitrate > 0:
-                summary = f"当前输出均码 {_bitrate(bitrate)}"
+            if audio_projection_bps is not None:
                 duration = task.media.duration_seconds
-                if duration and math.isfinite(duration):
-                    projection = bitrate * duration / 8
-                    if math.isfinite(projection):
-                        summary += f"  ·  按当前速率外推 {format_media_size(projection)}"
-                now = time.monotonic()
-                if (summary != self.secondary.full_text
-                        and (not self.secondary.full_text
-                             or now - self._last_secondary_update >= 0.75)):
+                projection = (audio_projection_bps * duration / 8
+                              if duration and math.isfinite(duration) and duration > 0
+                              and math.isfinite(audio_projection_bps) and audio_projection_bps > 0
+                              else None)
+                source_size = getattr(task.media, "size_bytes", None)
+                if projection is not None and math.isfinite(projection):
+                    summary = f"预计输出 {format_media_size(projection)}"
+                    color = "#34465a"
+                    if isinstance(source_size, (int, float)) and source_size > 0:
+                        if projection < source_size:
+                            summary += "  ·  预计小于源文件 ↓"
+                            color = "#126b30"
+                        elif projection > source_size:
+                            summary += "  ·  预计大于源文件 ↑"
+                            color = "#a12622"
+                        else:
+                            summary += "  ·  预计与源文件相近"
+                    self.secondary.setStyleSheet(f"color: {color}; font-weight: 600;")
                     self.secondary.set_full_text(summary)
                     self.secondary.setToolTip(
-                        summary + "。当前均码由已生成文件大小和已转码时长计算；外推会随画面复杂度变化。"
+                        f"{summary}；源文件 {format_media_size(source_size)}。{audio_estimate_note}"
                     )
-                    self._last_secondary_update = now
-                if self.secondary.isHidden():
                     self.secondary.show()
+                else:
+                    self.secondary.set_full_text(audio_estimate_note or "源文件时长未知，暂无法估算输出大小")
+                    self.secondary.show()
+            elif audio_estimate_note:
+                self.secondary.set_full_text(audio_estimate_note)
+                self.secondary.setToolTip(audio_estimate_note)
+                self.secondary.show()
+            if math.isfinite(bitrate) and bitrate > 0:
+                if audio_projection_bps is None and not audio_estimate_note:
+                    summary = f"当前输出均码 {_bitrate(bitrate)}"
+                    duration = task.media.duration_seconds
+                    if duration and math.isfinite(duration):
+                        projection = bitrate * duration / 8
+                        if math.isfinite(projection):
+                            summary += f"  ·  按当前速率外推 {format_media_size(projection)}"
+                    now = time.monotonic()
+                    if (summary != self.secondary.full_text
+                            and (not self.secondary.full_text
+                                 or now - self._last_secondary_update >= 0.75)):
+                        self.secondary.set_full_text(summary)
+                        self.secondary.setToolTip(
+                            summary + "。当前均码由已生成文件大小和已转码时长计算；外推会随画面复杂度变化。"
+                        )
+                        self._last_secondary_update = now
+                    if self.secondary.isHidden():
+                        self.secondary.show()
         if self.currentIndex() != 0:
             self.setCurrentIndex(0)
 

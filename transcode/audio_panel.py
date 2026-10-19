@@ -20,13 +20,15 @@ from .audio_core import (
     AUDIO_EXTENSIONS, AUDIO_FORMATS, FORMAT_BITRATES_KBPS, FORMAT_SAMPLE_RATES,
     LOSSY_BITRATES_KBPS, SAMPLE_RATES,
     AudioInfo, AudioOptions, audio_bitrate_bounds, audio_rate_error,
-    archive_audio_output, collect_audio, probe_audio, transcode_audio,
+    archive_audio_output, collect_audio, effective_audio_bitrate_bps,
+    probe_audio, transcode_audio,
 )
 from .core import TranscodeStuck, UserCancelled
 from .media_info import format_media_size
+from .parallel_controls import parallelism_controls
 from .process import ProcessControl
 from .queue_state import media_fields
-from .resume import checkpoint_directory, checkpoint_progress
+from .resume import checkpoint_directory, checkpoint_progress, checkpoint_media_seconds
 from .queue_outcome import QueueOutcomeWidget
 from .video_cell import VideoCellDelegate
 
@@ -156,10 +158,12 @@ class AudioWorker(QThread):
     def run(self) -> None:
         task = self.task
         output: Path | None = None
+        initial_media_seconds = 0.0
 
         def progress(value: float | None, media_seconds: float, elapsed: float,
                      output_bitrate: float) -> None:
-            speed = max(0.0, media_seconds / elapsed) if elapsed > 0 else 0.0
+            processed = max(0.0, media_seconds - initial_media_seconds)
+            speed = processed / elapsed if elapsed > 0 else 0.0
             duration = task.media.duration_seconds
             remaining = ((duration - media_seconds) / speed
                          if duration and duration > media_seconds and speed > 0 else -1.0)
@@ -169,6 +173,7 @@ class AudioWorker(QThread):
             )
 
         try:
+            initial_media_seconds = checkpoint_media_seconds("audio", task.identifier)
             source_stat = task.source.stat()
             output = transcode_audio(task.source, task.options, task.media, progress,
                                      self.control, checkpoint_id=task.identifier)
@@ -211,7 +216,7 @@ def audio_badges(info: AudioInfo) -> list[tuple[str, str]]:
 
 
 class AudioPanel(QWidget):
-    """Provide an audio queue that snapshots the shared output directory on import."""
+    """Provide a bounded audio queue with per-task encoding snapshots."""
 
     status_message = Signal(str)
     settings_changed = Signal()
@@ -252,8 +257,6 @@ class AudioPanel(QWidget):
         self.max_parallel_tasks = QSpinBox()
         self.max_parallel_tasks.setRange(1, 16)
         self.max_parallel_tasks.setValue(1)
-        self.max_parallel_tasks.setSuffix(" 个")
-        self.max_parallel_tasks.setFixedWidth(78)
         self.max_parallel_tasks.setToolTip("最多同时运行的音频转码任务；默认 1 个")
         self.max_parallel_tasks.setAccessibleName("音频任务最大并发数")
         source_row.addWidget(self.add_files)
@@ -262,7 +265,7 @@ class AudioPanel(QWidget):
         source_row.addWidget(self.skip_matching)
         source_row.addWidget(self.auto_archive)
         source_row.addWidget(QLabel("最大并发数"))
-        source_row.addWidget(self.max_parallel_tasks)
+        source_row.addWidget(parallelism_controls(self.max_parallel_tasks))
         source_row.addStretch()
         layout.addLayout(source_row)
         self.add_files.clicked.connect(self._choose_files)
@@ -642,6 +645,8 @@ class AudioPanel(QWidget):
                 if source in self.task_ids:
                     continue
                 status = record.get("status")
+                if status in {"已归档", "已跳过"}:
+                    continue
                 if status not in {"待开始", "已暂停", "失败", "已停止", "已完成", "已归档", "已跳过", "输出已删除"}:
                     status = "已暂停"
                 saved_progress = checkpoint_progress("audio", identifier)
@@ -674,7 +679,19 @@ class AudioPanel(QWidget):
         if task.status in {"已完成", "已归档", "已跳过", "失败", "已停止", "输出已删除"}:
             outcome.show_result(task.output, task.message)
         else:
-            outcome.show_progress(task)
+            fmt = AUDIO_FORMATS[task.options.format_key]
+            if fmt.lossy:
+                rate = effective_audio_bitrate_bps(task.options, task.media)
+                note = "根据实际采用的目标码率估算；封装和可变码率会使最终大小不同"
+            elif task.options.format_key == "wav":
+                sample_rate = task.options.sample_rate or task.media.sample_rate
+                rate = (sample_rate * task.media.channels * 16
+                        if sample_rate and task.media.channels else None)
+                note = "按 16 位 PCM 数据估算，另有少量文件头开销" if rate else "源采样频率或声道数未知，暂无法估算输出大小"
+            else:
+                rate = None
+                note = "FLAC 大小取决于音频内容，编码完成前无法可靠估算"
+            outcome.show_progress(task, audio_projection_bps=rate, audio_estimate_note=note)
         remove = self.table.cellWidget(row, 4)
         if isinstance(remove, QPushButton):
             remove.setEnabled(task.identifier not in self.active)
@@ -709,13 +726,14 @@ class AudioPanel(QWidget):
 
     def _skip_matching_tasks(self, candidates: list[AudioTask]) -> int:
         skipped = 0
-        for task in candidates:
+        for task in list(candidates):
             if not self._can_skip_format(task):
                 continue
             task.ready = False
             task.status = "已跳过"
             task.message = f"源编码 {task.media.codec} 与目标音频格式相同，按设置跳过"
             self._update_row(task)
+            self._remove_task(task)
             skipped += 1
         if skipped:
             self.status_message.emit(f"已跳过 {skipped} 个与目标格式相同的音频任务")
@@ -871,6 +889,8 @@ class AudioPanel(QWidget):
         if self.active.get(worker.task.identifier) is worker:
             del self.active[worker.task.identifier]
         worker.deleteLater()
+        if worker.task.status in {"已归档", "已跳过"}:
+            self._remove_task(worker.task)
         if not self.active:
             self.activity_changed.emit()
         self._schedule()
