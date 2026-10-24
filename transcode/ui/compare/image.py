@@ -1,13 +1,17 @@
 """Synchronized normalized image comparison with zoom, pan and pixel grids."""
 from __future__ import annotations
 
+import logging
 import math
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, QRectF, QPointF
 from PySide6.QtGui import QImage, QPainter, QPen, QColor
 from PySide6.QtWidgets import QBoxLayout, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
-from .image_decode import ImageLoadThread, ImageRegionThread
+from .image_cache import ImagePixelCache, file_identity
+from .image_decode import ImageLoadThread, ImageRegionThread, ImageCacheThread, MAX_DECODED_SIDE
+
+LOG = logging.getLogger(__name__)
 
 
 class ImageCanvas(QWidget):
@@ -105,12 +109,17 @@ class ImageCompareWidget(QWidget):
         self.center = (.5, .5)
         self.worker: ImageLoadThread | None = None
         self.detail_worker: ImageRegionThread | None = None
-        self.workers: set[ImageLoadThread | ImageRegionThread] = set()
+        self.cache_worker: ImageCacheThread | None = None
+        self.cache: ImagePixelCache | None = None
+        self._retired_caches: set[ImagePixelCache] = set()
+        self.workers: set[ImageLoadThread | ImageRegionThread | ImageCacheThread] = set()
         self._pending_detail = False
+        self._cache_notice = ""
+        self._cache_fallback = False
         self._last_detail_crops: tuple[tuple[int, int, int, int], tuple[int, int, int, int]] | None = None
         self._detail_timer = QTimer(self)
         self._detail_timer.setSingleShot(True)
-        self._detail_timer.setInterval(180)
+        self._detail_timer.setInterval(40)
         self._detail_timer.timeout.connect(self._request_detail)
         layout = QVBoxLayout(self)
         controls = QHBoxLayout()
@@ -153,16 +162,17 @@ class ImageCompareWidget(QWidget):
         except OSError as error:
             self.status.setText(f"无法读取对比文件：{error}")
             return
+        self._loading_identity = identity
         if self._preview_cache and self._preview_cache[0] == identity:
             self.images = list(self._preview_cache[1])
             dimensions = self._preview_cache[2]
             self.dimensions = [dimensions[0], dimensions[1], dimensions[0]]
             self.reset_view()
             self.status.setText(self._size_status())
+            self._start_cache(dimensions, identity)
             return
         self.status.setText(f"正在加载：{source.name} / {output.name}…")
         worker = ImageLoadThread(source, output)
-        self._loading_identity = identity
         self.worker = worker
         self.workers.add(worker)
         worker.ready.connect(lambda previews, sizes, owned=worker: self._ready(owned, previews, sizes))
@@ -185,16 +195,92 @@ class ImageCompareWidget(QWidget):
             self.dimensions = [sizes[0], sizes[1], sizes[0]]
             self.reset_view()
             self.status.setText(self._size_status())
+            self._start_cache(sizes, current_identity)
 
     @staticmethod
     def _cache_key(paths: tuple[Path, Path]) -> tuple[tuple[Path, int, int, int, int], ...]:
-        return tuple((path, (stat := path.stat()).st_dev, stat.st_ino,
-                      stat.st_size, stat.st_mtime_ns) for path in paths)
+        return file_identity(paths)
 
     def _size_status(self) -> str:
         (sw, sh), (ow, oh) = self.dimensions[:2]
-        return (f"原图 {sw}×{sh} · 转换后 {ow}×{oh} · 放大后加载局部细节；"
-                "差分为可见 RGB 绝对差 ×4，黑色为相同（非画质评分）")
+        return (f"原图 {sw}×{sh} · 转换后 {ow}×{oh} · 差分为可见 RGB 绝对差 ×4，"
+                f"黑色为相同（非画质评分）{self._cache_notice}")
+
+    def _start_cache(self, sizes: tuple[tuple[int, int], tuple[int, int]],
+                     identity: tuple[tuple[Path, int, int, int, int], ...]) -> None:
+        if self.paths is None:
+            return
+        if all(max(size) <= MAX_DECODED_SIDE for size in sizes):
+            self._cache_notice = "；预览已包含原始像素"
+            self.status.setText(self._size_status())
+            return
+        try:
+            cache = ImagePixelCache(self.paths, sizes, identity)
+        except OSError as error:
+            self._cache_notice = f"；临时缓存不可用：{error}"
+            self.status.setText(self._size_status())
+            return
+        self.cache = cache
+        self._cache_fallback = False
+        self._cache_notice = "；正在准备快速局部预览…"
+        self.status.setText(self._size_status())
+        worker = ImageCacheThread(cache)
+        self.cache_worker = worker
+        self.workers.add(worker)
+        worker.ready.connect(lambda owned=worker: self._cache_ready(owned))
+        worker.failed.connect(lambda message, owned=worker: self._cache_failed(owned, message))
+        worker.finished.connect(lambda owned=worker: self._cache_finished(owned))
+        worker.start()
+
+    def _cache_ready(self, worker: ImageCacheThread) -> None:
+        if self.cache_worker is not worker:
+            return
+        try:
+            unchanged = self.paths is not None and self._cache_key(self.paths) == worker.cache.identity
+        except OSError:
+            unchanged = False
+        if not unchanged:
+            self._cache_failed(worker, "对比文件在缓存时发生变化")
+            return
+        self._cache_notice = "；局部缓存已就绪"
+        self._cache_fallback = False
+        self.status.setText(self._size_status())
+        self._last_detail_crops = None
+        if self.detail_worker is not None:
+            self._pending_detail = True
+            self.detail_worker.requestInterruption()
+        elif self._needs_detail():
+            self._detail_timer.start(0)
+
+    def _cache_failed(self, worker: ImageCacheThread, message: str) -> None:
+        if self.cache_worker is worker:
+            self._cache_notice = f"；{message}"
+            self._cache_fallback = True
+            self.status.setText(self._size_status())
+            if self._needs_detail():
+                self._detail_timer.start(0)
+
+    def _cache_finished(self, worker: ImageCacheThread) -> None:
+        self.workers.discard(worker)
+        if self.cache_worker is worker:
+            if worker.cache.ready and not self._cache_fallback and self._cache_notice != "；局部缓存已就绪":
+                self._cache_ready(worker)
+            elif worker.failure and not self._cache_fallback:
+                self._cache_failed(worker, worker.failure)
+            self.cache_worker = None
+        worker.deleteLater()
+        self._reap_caches()
+
+    def _reap_caches(self) -> None:
+        active = {getattr(worker, "cache", None) for worker in self.workers}
+        for cache in tuple(self._retired_caches):
+            if cache not in active:
+                try:
+                    cache.close()
+                except OSError:
+                    LOG.exception("Could not release image comparison cache")
+                else:
+                    self._retired_caches.discard(cache)
 
     def _failed(self, worker: ImageLoadThread, message: str) -> None:
         if self.worker is worker:
@@ -239,11 +325,15 @@ class ImageCompareWidget(QWidget):
             scale = min(canvas.width() / width, canvas.height() / height) * self.zoom
             preview = self.images[index]
             assert preview is not None
+            if preview.width() == width and preview.height() == height:
+                continue
             if preview.width() >= width * scale / 1.2 and preview.height() >= height * scale / 1.2:
                 continue
             detail = self.details[index]
             if detail and self._covers(detail[1], visible[index]):
                 cropped, (_, _, crop_w, crop_h) = detail
+                if cropped.width() == crop_w and cropped.height() == crop_h:
+                    continue
                 if cropped.width() >= crop_w * scale / 1.2 and cropped.height() >= crop_h * scale / 1.2:
                     continue
             return True
@@ -252,19 +342,31 @@ class ImageCompareWidget(QWidget):
     def _request_detail(self) -> None:
         if not self._needs_detail():
             return
+        if (self.cache_worker is not None and not self._cache_fallback and
+                self.cache is not None and not self.cache.ready):
+            return
+        try:
+            if self.paths is None or self._cache_key(self.paths) != self._loading_identity:
+                self.status.setText("对比文件已变化，请从输出页重新选择")
+                return
+        except OSError as error:
+            self.status.setText(f"无法读取对比文件：{error}")
+            return
         visible = self._visible_crops()
         if self.detail_worker is not None:
             if all(self._covers(crop, view) for crop, view in zip(self.detail_worker.crops, visible)):
+                self._pending_detail = True
                 return
             self._pending_detail = True
-            self.detail_worker.requestInterruption()
+            if self.cache is None or not self.cache.ready:
+                self.detail_worker.requestInterruption()
             return
         self._pending_detail = False
-        crops = self._visible_crops(padding=2.0)
+        crops = self._visible_crops(padding=1.6)
         if crops == self._last_detail_crops:
             return
         self._last_detail_crops = crops
-        worker = ImageRegionThread(self.paths, crops)
+        worker = ImageRegionThread(self.paths, crops, self.cache)
         self.detail_worker = worker
         self.workers.add(worker)
         worker.ready.connect(lambda images, owned=worker: self._detail_ready(owned, images))
@@ -275,14 +377,20 @@ class ImageCompareWidget(QWidget):
     def _detail_ready(self, worker: ImageRegionThread,
                       images: tuple[QImage, QImage, QImage]) -> None:
         if self.detail_worker is worker:
-            self.details = list(zip(images, (*worker.crops, worker.crops[0])))
-            self.status.setText(self._size_status())
-            for canvas in self.canvases:
-                canvas.update()
+            if all(self._covers(crop, visible) for crop, visible in
+                   zip(worker.crops, self._visible_crops())):
+                self.details = list(zip(images, (*worker.crops, worker.crops[0])))
+                self.status.setText(self._size_status())
+                for canvas in self.canvases:
+                    canvas.update()
+            else:
+                self._pending_detail = True
 
     def _detail_failed(self, worker: ImageRegionThread, message: str) -> None:
         if self.detail_worker is worker:
             self.status.setText(f"局部清晰预览不可用，仍可使用缩放视图：{message}")
+            self._pending_detail = False
+            self._detail_timer.stop()
             self._last_detail_crops = None
 
     def _detail_finished(self, worker: ImageRegionThread) -> None:
@@ -292,6 +400,7 @@ class ImageCompareWidget(QWidget):
             if self._pending_detail and self.paths is not None:
                 self._detail_timer.start(0)
         worker.deleteLater()
+        self._reap_caches()
 
     def toggle_layout(self) -> None:
         vertical = self.views.direction() == QBoxLayout.Direction.LeftToRight
@@ -346,7 +455,15 @@ class ImageCompareWidget(QWidget):
         if self.detail_worker:
             self.detail_worker.requestInterruption()
             self.detail_worker = None
+        if self.cache_worker:
+            self.cache_worker.requestInterruption()
+            self.cache_worker = None
+        if self.cache:
+            self._retired_caches.add(self.cache)
+            self.cache = None
         self._pending_detail = False
+        self._cache_notice = ""
+        self._cache_fallback = False
         self._last_detail_crops = None
         self._loading_identity = None
         self.paths = None
@@ -354,6 +471,7 @@ class ImageCompareWidget(QWidget):
         self.details = [None] * 3
         self.dimensions = [(1, 1)] * 3
         self.reset_view()
+        self._reap_caches()
 
     def shutdown(self) -> bool:
         self.clear()
@@ -363,4 +481,12 @@ class ImageCompareWidget(QWidget):
         stopped = True
         for worker in tuple(self.workers):
             stopped = worker.wait(12000) and stopped
+        if stopped:
+            for cache in tuple(self._retired_caches):
+                try:
+                    cache.close()
+                except OSError:
+                    LOG.exception("Could not release image comparison cache on shutdown")
+                else:
+                    self._retired_caches.discard(cache)
         return stopped
