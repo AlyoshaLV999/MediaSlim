@@ -18,7 +18,8 @@ from PySide6.QtWidgets import (
 
 from transcode.media.compression_advice import build_compression_advice
 from transcode.video.core import (
-    DEFAULT_PRESET, VIDEO_PROFILES, is_target_codec, parse_bitrate, resolve_encoder_preset,
+    DEFAULT_PRESET, VIDEO_EXTENSIONS, VIDEO_PROFILES, is_target_codec, parse_bitrate,
+    resolve_encoder_preset, resolve_video_container,
 )
 from transcode.media.info import VideoInfo, media_badges
 from transcode.config.presets import METHOD_PRESETS
@@ -70,6 +71,11 @@ class MainWindow(MainWindowPages, QMainWindow):
             or data_directory() / "output"
         ))
         self.codec.button(1 if settings.get("codec") == "av1" else 0).setChecked(True)
+        saved_container = settings.get("container", "mp4")
+        container_id = {"mp4": 0, "mkv": 1, "source": 2}.get(
+            saved_container if isinstance(saved_container, str) else "mp4", 0
+        )
+        self.container.button(container_id).setChecked(True)
         saved_method = str(settings.get("method", "cpu-balanced"))
         self.method_buttons[saved_method if saved_method in METHOD_PRESETS else "cpu-balanced"].setChecked(True)
         self._apply_method()
@@ -154,12 +160,15 @@ class MainWindow(MainWindowPages, QMainWindow):
                     source = Path(record["source"])
                     output_dir = Path(record["output_dir"])
                     codec = record["codec"]
+                    container = record.get("container", "mp4")
                     encoder = record["encoder"]
                     crf = record["crf"]
                     preset = record["preset"]
                     fps = record.get("fps")
                     max_bitrate = record.get("max_bitrate")
-                    if (not isinstance(codec, str) or not isinstance(encoder, str)
+                    if (not isinstance(codec, str) or not isinstance(container, str)
+                            or f".{container}" not in VIDEO_EXTENSIONS
+                            or not isinstance(encoder, str)
                             or not isinstance(crf, int) or isinstance(crf, bool)
                             or not isinstance(preset, str)
                             or fps is not None and (not isinstance(fps, (int, float)) or not math.isfinite(fps))
@@ -186,6 +195,7 @@ class MainWindow(MainWindowPages, QMainWindow):
                         identifier, source, codec, encoder, crf, preset, fps, max_bitrate,
                         output_dir, record.get("auto_archive") is True,
                         record.get("preserve_source") is True,
+                        container=container,
                         media=VideoInfo(**media_fields(record.get("media"), VideoInfo)),
                         status=status,
                         progress=max(0, min(100, int(record.get("progress", 0)))),
@@ -285,6 +295,9 @@ class MainWindow(MainWindowPages, QMainWindow):
 
     def _codec_name(self) -> str:
         return "av1" if self.codec.checkedId() == 1 else "h265"
+
+    def _selected_container(self) -> str:
+        return {0: "mp4", 1: "mkv", 2: "source"}.get(self.container.checkedId(), "mp4")
 
     def _method_key(self) -> str:
         button = self.method.checkedButton()
@@ -434,7 +447,7 @@ class MainWindow(MainWindowPages, QMainWindow):
         return ConversionSettings(
             codec, encoder, self.crf.value(), preset, self._selected_fps(),
             bitrate, self._output_dir(), self.auto_archive.isChecked(),
-            False,
+            False, self._selected_container(),
         )
 
     def _add_task(self, name: str, image: bytes, info: VideoInfo) -> None:
@@ -446,7 +459,8 @@ class MainWindow(MainWindowPages, QMainWindow):
         task = Task(
             uuid4().hex, path, options.codec, options.encoder, options.crf, options.preset,
             options.fps, options.max_bitrate, options.output_dir,
-            options.auto_archive, options.preserve_source, media=info,
+            options.auto_archive, options.preserve_source,
+            container=resolve_video_container(options.container, path), media=info,
         )
         self._insert_task(task, image)
         if self.skip_matching_codec and self._can_skip_codec(task):
@@ -596,6 +610,7 @@ class MainWindow(MainWindowPages, QMainWindow):
     def _can_skip_codec(self, task: Task) -> bool:
         return (task.status in {"待开始", "正在排队", "已暂停"} and
                 task.identifier not in self.active and
+                task.container == task.source.suffix.lower().lstrip(".") and
                 is_target_codec(task.media.codec, task.codec))
 
     def _skip_matching_tasks(self, candidates: list[Task]) -> int:
@@ -792,6 +807,7 @@ class MainWindow(MainWindowPages, QMainWindow):
             save_settings({
                 "output_dir": self.output_path.text().strip(),
                 "codec": self._codec_name(),
+                "container": self._selected_container(),
                 "method": self._method_key(),
                 "profile": self.profile.currentData(),
                 "crf": self.crf.value(),

@@ -204,14 +204,33 @@ class MainWindowPages:
         controls_layout = QVBoxLayout(controls)
         controls_layout.setContentsMargins(0, 0, 2, 0)
         controls_layout.setSpacing(6)
-        encoding = QGroupBox("编码格式与方案")
+        encoding = QGroupBox("输出封装与编码")
         encoding_layout = QVBoxLayout(encoding)
         encoding_layout.setSpacing(6)
+        container_row = QHBoxLayout()
+        container_row.setSpacing(6)
+        container_row.addWidget(QLabel("封装格式"))
+        self.container = QButtonGroup(self)
+        for identifier, label, tooltip in (
+            (0, "MP4", "输出 MP4；文本字幕会转为 mov_text，图像字幕不支持"),
+            (1, "MKV", "输出 Matroska；保留源字幕轨道及其编码"),
+            (2, "匹配源", "保持每个源文件自己的容器格式和扩展名，例如 MOV、MP4、MKV、FLV"),
+        ):
+            button = QPushButton(label)
+            button.setCheckable(True)
+            button.setToolTip(tooltip)
+            self.container.addButton(button, identifier)
+            container_row.addWidget(button)
+        self.container.button(0).setChecked(True)
+        self.container.idClicked.connect(lambda _identifier: self._save_settings())
+        container_row.addStretch()
+        encoding_layout.addLayout(container_row)
+
         format_row = QHBoxLayout()
         format_row.setSpacing(6)
-        format_row.addWidget(QLabel("格式"))
+        format_row.addWidget(QLabel("视频编码"))
         self.codec = QButtonGroup(self)
-        for identifier, label in ((0, "H.265 · MP4"), (1, "AV1 · MP4")):
+        for identifier, label in ((0, "H.265"), (1, "AV1")):
             button = QPushButton(label)
             button.setCheckable(True)
             self.codec.addButton(button, identifier)
@@ -425,7 +444,7 @@ class MainWindowPages:
         heading = QLabel("设置与日志")
         heading.setStyleSheet("font-size: 18px; font-weight: 650;")
         layout.addWidget(heading)
-        hint = QLabel("输出目录可在“输出”页修改。新加入的任务使用当前目录与编码选项；已有任务保留加入时的设置。")
+        hint = QLabel("输出目录可在“输出”页修改。新加入的任务使用当前目录与转码参数；已有任务保留加入时的设置。")
         hint.setWordWrap(True)
         layout.addWidget(hint)
         version = QLabel(f"参考 FFmpeg 版本（用户提供）：{REFERENCE_FFMPEG_VERSION}\n实际可用编码器仍取决于运行时 FFmpeg 与显卡驱动。")

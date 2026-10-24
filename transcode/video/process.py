@@ -14,9 +14,12 @@ from transcode.video.core import (
     TranscodeStuck, STUCK_TIMEOUT_SECONDS, PROGRESS_POLL_INTERVAL_SECONDS,
     PROCESS_TERMINATE_GRACE_SECONDS, get_video_stream, get_codec_name,
     is_already_target, should_warn_efficiency, EFFICIENT_ACTION_TIMEOUT_SECONDS,
-    get_audio_streams,
+    get_audio_streams, get_subtitle_streams,
+    MOV_CONTAINER_EXTENSIONS,
     parse_fps, resolve_effective_fps, resolve_effective_max_bitrate,
     unique_output_path, build_ffmpeg_command, get_duration, ffprobe_json,
+    resolve_video_container,
+    validate_video_container_codec,
     validate_output, format_size, format_savings,
 )
 from transcode.video.dialogs import ask_yes_no
@@ -457,6 +460,7 @@ def transcode_video(
     control: ProcessControl | None = None,
     encoder: str | None = None,
     checkpoint_id: str | None = None,
+    container: str = "mp4",
 ) -> dict:
     """Probe, encode and validate a video; desktop tasks can retain segment checkpoints."""
     if control and control.cancel_requested.is_set():
@@ -472,6 +476,30 @@ def transcode_video(
     if source_info is None or get_video_stream(source_info) is None:
         return make_result("broken", input_path, None, "ffprobe 无法读取视频信息")
 
+    try:
+        output_container = resolve_video_container(container, input_path)
+        validate_video_container_codec(output_container, codec)
+    except ValueError as error:
+        return make_result("error", input_path, None, str(error))
+
+    subtitle_streams = get_subtitle_streams(source_info)
+    bitmap_subtitle_codecs = {
+        "dvd_subtitle", "hdmv_pgs_subtitle", "dvb_subtitle", "xsub",
+        "dvb_teletext", "arib_caption",
+    }
+    unsupported_mov_subtitles = sorted({
+        str(stream.get("codec_name") or "未知字幕")
+        for stream in subtitle_streams
+        if isinstance(stream.get("codec_name"), str)
+        and stream.get("codec_name") in bitmap_subtitle_codecs
+    })
+    if output_container in MOV_CONTAINER_EXTENSIONS and unsupported_mov_subtitles:
+        return make_result(
+            "error", input_path, None,
+            f"{output_container.upper()} 无法保留图像字幕轨道（"
+            + ", ".join(unsupported_mov_subtitles)
+            + "）；请将封装格式改为 MKV 后重试，源文件未修改。",
+        )
     source_codec = get_codec_name(source_info)
 
     # 仅当编码、帧率、码率等所有目标条件都已满足时才跳过。
@@ -480,7 +508,7 @@ def transcode_video(
     already_target, skip_reason = is_already_target(
         source_info, input_path, codec, fps, max_bitrate
     )
-    if already_target:
+    if already_target and input_path.suffix.lower() == f".{output_container}":
         return make_result("skipped", input_path, None, skip_reason)
 
     if should_warn_efficiency(source_codec, codec):
@@ -512,9 +540,9 @@ def transcode_video(
 
     if checkpoint_id is not None:
         from transcode.video.resume import checkpoint_directory
-        output_path = checkpoint_directory("video", checkpoint_id) / "joined.mp4"
+        output_path = checkpoint_directory("video", checkpoint_id) / f"joined.{output_container}"
     else:
-        output_path = unique_output_path(input_path, output_dir)
+        output_path = unique_output_path(input_path, output_dir, output_container)
     command = build_ffmpeg_command(
         input_path,
         output_path,
@@ -524,6 +552,7 @@ def transcode_video(
         fps=effective_fps,
         max_bitrate=effective_max_bitrate,
         encoder=encoder,
+        container=output_container,
     )
     # Keep non-zero source timestamps intact in whole-file fallback and FPS
     # conversion paths so audio and video retain their original timeline.
@@ -553,6 +582,7 @@ def transcode_video(
             options = {
                 "codec": codec, "encoder": encoder, "crf": crf, "preset": preset,
                 "fps": effective_fps, "max_bitrate": effective_max_bitrate,
+                "container": output_container,
                 "segment_timeline": VIDEO_SEGMENT_TIMELINE_VERSION,
                 "source_identity": [source_stat.st_dev, source_stat.st_ino,
                                     source_stat.st_size, source_stat.st_mtime_ns],
@@ -626,7 +656,7 @@ def transcode_video(
             def final_video_command(listing: Path, destination: Path) -> list[str]:
                 # Video chunks are independently encoded; source audio/subtitles
                 # retain their original packet timestamps and are joined only once.
-                return [
+                args = [
                     "ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
                     "-copyts", "-itsoffset", f"{initial_video_offset:.9f}",
                     "-f", "concat", "-safe", "1", "-i", str(listing),
@@ -634,8 +664,11 @@ def transcode_video(
                     "-map", "0:v:0", "-map", "1:a?", "-map", "1:s?",
                     "-map", "1:d?", "-map", "1:t?",
                     "-map_metadata", "1", "-map_chapters", "1", "-c", "copy",
-                    "-movflags", "+faststart", "-progress", "pipe:1", str(destination),
                 ]
+                if output_container in MOV_CONTAINER_EXTENSIONS:
+                    args += ["-c:s", "mov_text", "-movflags", "+faststart"]
+                args += ["-progress", "pipe:1", str(destination)]
+                return args
 
             if effective_fps is not None:
                 print("提示：设置了输出帧率，采用全片转码以保持帧率采样相位连续。")
@@ -711,6 +744,8 @@ def transcode_video(
         )
         if checkpoint_id is not None:
             output_path = _publish_checkpoint_video(input_path, output_dir, output_path)
+        if subtitle_streams and output_container in MOV_CONTAINER_EXTENSIONS:
+            msg += f" {output_container.upper()} 文本字幕已转换为 mov_text，样式可能简化。"
         result_item = make_result("low_saving", input_path, output_path, msg)
         result_item["source_size"] = source_size
         result_item["output_size"] = output_size
@@ -718,7 +753,10 @@ def transcode_video(
 
     if checkpoint_id is not None:
         output_path = _publish_checkpoint_video(input_path, output_dir, output_path)
-    result_item = make_result("success", input_path, output_path, "转码并校验成功")
+    success_message = "转码并校验成功"
+    if subtitle_streams and output_container in MOV_CONTAINER_EXTENSIONS:
+        success_message += f"；文本字幕已转换为 mov_text，复杂样式可能简化"
+    result_item = make_result("success", input_path, output_path, success_message)
     result_item["source_size"] = source_size
     result_item["output_size"] = output_size
     return result_item
@@ -728,7 +766,7 @@ def _publish_checkpoint_video(source: Path, output_dir: Path, joined: Path) -> P
     """Publish a validated checkpoint without overwriting another task's output."""
     from transcode.video.archive import _publish_unoccupied
     for _ in range(10001):
-        target = unique_output_path(source, output_dir)
+        target = unique_output_path(source, output_dir, joined.suffix.lstrip("."))
         try:
             _publish_unoccupied(joined, target)
             return target

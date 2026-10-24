@@ -172,7 +172,8 @@ def _manifest(kind: str, identifier: str, source: Path, options: dict,
             )
             can_rebuild_video = (
                 kind == "video" and isinstance(old_options, dict)
-                and bool(missing_keys) and missing_keys == {"segment_timeline"}
+                and bool(missing_keys)
+                and missing_keys <= {"segment_timeline", "container"}
                 and options.get("segment_timeline") == VIDEO_SEGMENT_TIMELINE_VERSION
                 and old_options == {key: value for key, value in options.items() if key in old_options}
                 and saved.get("version") == 1 and saved.get("source") == expected["source"]

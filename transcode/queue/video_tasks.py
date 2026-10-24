@@ -31,6 +31,7 @@ class Task:
     output_dir: Path
     auto_archive: bool
     preserve_source: bool
+    container: str = "mp4"
     media: VideoInfo = VideoInfo()
     ready: bool = False
     status: str = "待开始"
@@ -55,6 +56,7 @@ class ConversionSettings:
     output_dir: Path
     auto_archive: bool
     preserve_source: bool
+    container: str = "mp4"
 
 
 class ImportThread(QThread):
@@ -141,7 +143,7 @@ class TaskThread(QThread):
                     task.source, task.codec, task.crf, task.preset, task.fps,
                     task.max_bitrate, task.output_dir, "force", False, 0.03,
                     progress_callback=progress, control=self.control, encoder=task.encoder,
-                    checkpoint_id=task.identifier,
+                    checkpoint_id=task.identifier, container=task.container,
                 )
                 result["source_identity"] = (
                     source_stat.st_dev, source_stat.st_ino,

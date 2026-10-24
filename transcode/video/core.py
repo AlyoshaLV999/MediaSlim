@@ -12,6 +12,14 @@ VIDEO_EXTENSIONS = {
     ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm",
     ".m4v", ".ts", ".mts", ".m2ts", ".3gp", ".mpeg", ".mpg"
 }
+MOV_CONTAINER_EXTENSIONS = frozenset({"mp4", "mov", "m4v", "3gp"})
+VIDEO_CONTAINER_CODEC_ERRORS = {
+    ("webm", "h265"): "WebM 封装不支持 H.265；请选择 AV1 编码，或改用 MP4/MKV 封装。",
+    ("wmv", "h265"): "ASF/WMV 封装不支持 H.265；请选择 AV1 编码，或改用 MP4/MKV 封装。",
+    ("mov", "av1"): "MOV 封装不支持 AV1；请选择 H.265，或改用 MP4/MKV 封装。",
+    ("3gp", "h265"): "3GP 封装不支持 H.265；请改用 MP4/MKV 封装。",
+    ("3gp", "av1"): "3GP 封装不支持 AV1；请改用 MP4/MKV 封装。",
+}
 
 # 大致按压缩效率从低到高排列。这里只用于提示和默认跳过策略，不代表绝对画质/体积结果。
 CODEC_EFFICIENCY_RANK = {
@@ -471,29 +479,52 @@ def collect_videos(input_path: Path, include_sub_dirs: bool, output_dir: Path) -
     return sorted(videos)
 
 
-def unique_output_path(input_path: Path, output_dir: Path) -> Path:
-    output_path = output_dir / f"{input_path.stem}.mp4"
+def resolve_video_container(container: str, source_path: Path | None = None) -> str:
+    """Resolve MP4/MKV selection or retain a supported source file extension."""
+    if container == "source":
+        if source_path is None:
+            raise ValueError("匹配源格式时必须提供源文件路径")
+        source_extension = source_path.suffix.lower()
+        if source_extension not in VIDEO_EXTENSIONS:
+            raise ValueError(f"无法匹配不支持的源格式: {source_extension or '（无扩展名）'}")
+        return source_extension[1:]
+    if f".{container}" not in VIDEO_EXTENSIONS:
+        raise ValueError(f"不支持的输出封装格式: {container}")
+    return container
+
+
+def validate_video_container_codec(container: str, codec: str) -> None:
+    """Reject container/codec combinations that FFmpeg cannot mux reliably."""
+    message = VIDEO_CONTAINER_CODEC_ERRORS.get((container, codec))
+    if message:
+        raise ValueError(message)
+
+
+def unique_output_path(input_path: Path, output_dir: Path, container: str = "mp4") -> Path:
+    extension = resolve_video_container(container, input_path)
+    output_path = output_dir / f"{input_path.stem}.{extension}"
 
     if not output_path.exists():
         return output_path
 
     index = 1
     while True:
-        candidate = output_dir / f"{input_path.stem}_{index}.mp4"
+        candidate = output_dir / f"{input_path.stem}_{index}.{extension}"
         if not candidate.exists():
             return candidate
         index += 1
 
 
-def unique_archive_path(input_path: Path) -> Path:
-    archive_target = input_path.parent / f"{input_path.stem}.mp4"
+def unique_archive_path(input_path: Path, container: str = "mp4") -> Path:
+    extension = resolve_video_container(container, input_path)
+    archive_target = input_path.parent / f"{input_path.stem}.{extension}"
     if archive_target != input_path and not archive_target.exists():
         return archive_target
 
     index = 1
     while True:
         suffix = "_transcoded" if index == 1 else f"_transcoded_{index}"
-        candidate = input_path.parent / f"{input_path.stem}{suffix}.mp4"
+        candidate = input_path.parent / f"{input_path.stem}{suffix}.{extension}"
         if not candidate.exists():
             return candidate
         index += 1
@@ -644,12 +675,13 @@ def build_ffmpeg_command(
     fps: Optional[float] = None,
     max_bitrate: Optional[str] = None,
     encoder: str | None = None,
+    container: str = "mp4",
 ) -> list[str]:
     """
     构造 ffmpeg 转码命令。
 
     :param input_path: 源视频路径。
-    :param output_path: 目标 MP4 输出路径。
+    :param output_path: 目标输出路径；扩展名应与 container 一致。
     :param codec: 目标编码，取值 "h265" 或 "av1"。
     :param crf: 软件编码器使用 CRF，NVENC 使用 CQ；值越小越清晰。
     :param preset: 通用速度名称；AV1 也允许 0–13 的数值。
@@ -657,9 +689,14 @@ def build_ffmpeg_command(
     :param max_bitrate: 实际生效的视频峰值码率上限（如 "4M"）；None 表示不做码率限制。
         调用方应先用 resolve_effective_max_bitrate 根据源码率判断是否确实需要限制。
     :param encoder: 可选 FFmpeg 编码器名称；None 时沿用原来的软件编码器。
+    :param container: 输出封装格式；默认 MP4，也支持 MKV 或匹配受支持的源扩展名。
     :return: 完整 ffmpeg 命令参数列表。
     """
     video_codec = resolve_encoder(codec, encoder)
+    resolved_container = resolve_video_container(container, input_path)
+    validate_video_container_codec(resolved_container, codec)
+    if output_path.suffix.lower() != f".{resolved_container}":
+        raise ValueError("输出文件扩展名与所选封装格式不一致")
     hardware = video_codec.endswith("_nvenc")
     if not (1 <= crf <= 51 if hardware else 0 <= crf <= 63):
         raise ValueError("NVENC CQ 应在 1–51 之间" if hardware else "CRF 应在 0–63 之间")
@@ -694,13 +731,12 @@ def build_ffmpeg_command(
             "-bufsize", double_bitrate(max_bitrate),
         ]
 
-    command += [
-        "-c:a", "copy",
-        "-c:s", "copy",
-        "-map_metadata", "0",
-        "-movflags", "+faststart",
-        str(output_path),
-    ]
+    mov_container = resolved_container in MOV_CONTAINER_EXTENSIONS
+    command += ["-c:a", "copy", "-c:s", "mov_text" if mov_container else "copy",
+                "-map_metadata", "0"]
+    if mov_container:
+        command += ["-movflags", "+faststart"]
+    command.append(str(output_path))
     return command
 
 
@@ -763,6 +799,13 @@ def validate_output(
     output_audio_count = len(get_audio_streams(output_info))
     if source_audio_count != output_audio_count:
         errors.append(f"音频流数量不一致: 原始 {source_audio_count}, 输出 {output_audio_count}")
+
+    source_subtitle_count = len(get_subtitle_streams(source_info))
+    output_subtitle_count = len(get_subtitle_streams(output_info))
+    if source_subtitle_count != output_subtitle_count:
+        errors.append(
+            f"字幕流数量不一致: 原始 {source_subtitle_count}, 输出 {output_subtitle_count}"
+        )
 
     return len(errors) == 0, errors
 

@@ -7,7 +7,9 @@ import tempfile
 from pathlib import Path
 from typing import Optional
 
-from transcode.video.core import format_size, format_savings, unique_archive_path
+from transcode.video.core import (
+    VIDEO_EXTENSIONS, format_size, format_savings, unique_archive_path,
+)
 
 LOG = logging.getLogger(__name__)
 
@@ -50,8 +52,8 @@ def archive_transcoded_videos(results: list[dict], preserve_source: bool = False
 
     - 输出文件不小于源文件：默认删除转码文件，保留源文件；
       preserve_source=True 时保留两者，输出留在临时输出目录中。
-    - 输出文件更小：默认用转码结果替换源视频；若源文件不是 MP4，
-      则使用同名 MP4 作为替代文件，避免容器格式与扩展名不一致。
+    - 输出文件更小：默认用转码结果替换源视频；若容器不同，
+      则使用与输出封装格式相符的文件扩展名。
     - preserve_source=True 时不删除或覆盖源文件，而是将更小的转码结果
       归档到源目录中的独立文件；该模式用于 --no-delete。
     """
@@ -73,6 +75,13 @@ def archive_transcoded_videos(results: list[dict], preserve_source: bool = False
             item["status"] = "archive_error"
             item["message"] = "归档失败：输出路径与源文件相同，未修改文件"
             continue
+
+        output_extension = output_path.suffix.lower()
+        if output_extension not in VIDEO_EXTENSIONS:
+            item["status"] = "archive_error"
+            item["message"] = f"归档失败：不支持的输出格式 {output_extension or '（无扩展名）'}"
+            continue
+        container = output_extension[1:]
 
         source_identity = item.get("source_identity")
         try:
@@ -117,7 +126,7 @@ def archive_transcoded_videos(results: list[dict], preserve_source: bool = False
         savings_text = format_savings(source_size, output_size)
 
         if preserve_source:
-            archive_target = unique_archive_path(input_path)
+            archive_target = unique_archive_path(input_path, container)
 
             try:
                 shutil.move(str(output_path), str(archive_target))
@@ -140,12 +149,12 @@ def archive_transcoded_videos(results: list[dict], preserve_source: bool = False
                 item["message"] = f"归档失败，源文件保持不变: {error}"
             continue
 
-        if input_path.suffix.lower() == ".mp4":
+        if input_path.suffix.lower() == output_extension:
             # 在源文件所在盘创建私有副本，原子替换前仍保留原输出以便恢复。
             staged_path: Path | None = None
             try:
                 descriptor, stage_name = tempfile.mkstemp(
-                    prefix=f".{input_path.stem[:40]}-archive-", suffix=".mp4",
+                    prefix=f".{input_path.stem[:40]}-archive-", suffix=output_extension,
                     dir=input_path.parent,
                 )
                 os.close(descriptor)
@@ -182,14 +191,12 @@ def archive_transcoded_videos(results: list[dict], preserve_source: bool = False
                     staged_path.unlink(missing_ok=True)
             continue
 
-        # 转码结果固定为 MP4。
-        # 对于非 MP4 源文件，使用同名 MP4 接替原视频，
-        # 避免把 MP4 容器内容写进 .mkv/.avi 等错误扩展名。
+        # 容器不同则以目标封装的扩展名替换源文件，避免扩展名与内容不符。
         archive_target = None
         try:
             for index in range(10001):
                 suffix = "" if index == 0 else f"_transcoded{index if index > 1 else ''}"
-                candidate = input_path.parent / f"{input_path.stem}{suffix}.mp4"
+                candidate = input_path.parent / f"{input_path.stem}{suffix}{output_extension}"
                 try:
                     _publish_unoccupied(output_path, candidate)
                     archive_target = candidate
