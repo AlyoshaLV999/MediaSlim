@@ -118,8 +118,9 @@ class ImageCompareWidget(QWidget):
         self.orientation.clicked.connect(self.toggle_layout)
         reset = QPushButton("适应窗口")
         reset.clicked.connect(self.reset_view)
-        self.difference_button = QPushButton("显示差分")
+        self.difference_button = QPushButton("隐藏差分")
         self.difference_button.setCheckable(True)
+        self.difference_button.setChecked(True)
         self.difference_button.setToolTip("黑色表示可见颜色相同，亮处表示变化；RGB 通道差异放大 4 倍")
         self.difference_button.toggled.connect(self._toggle_difference)
         controls.addWidget(self.orientation)
@@ -139,7 +140,6 @@ class ImageCompareWidget(QWidget):
             self.views.addWidget(host, 1)
             if name.startswith("差分"):
                 self.diff_host = host
-        self.diff_host.hide()
         layout.addLayout(self.views, 1)
         self.status = QLabel("从输出页选择图像对比")
         self.status.setWordWrap(True)
@@ -192,7 +192,7 @@ class ImageCompareWidget(QWidget):
                       stat.st_size, stat.st_mtime_ns) for path in paths)
 
     def _size_status(self) -> str:
-        (sw, sh), (ow, oh) = self.dimensions
+        (sw, sh), (ow, oh) = self.dimensions[:2]
         return (f"原图 {sw}×{sh} · 转换后 {ow}×{oh} · 放大后加载局部细节；"
                 "差分为可见 RGB 绝对差 ×4，黑色为相同（非画质评分）")
 
@@ -301,6 +301,7 @@ class ImageCompareWidget(QWidget):
 
     def _toggle_difference(self, visible: bool) -> None:
         self.diff_host.setVisible(visible)
+        self.difference_button.setText("隐藏差分" if visible else "显示差分")
         self.repaint_views()
 
     def set_zoom(self, value: float) -> None:
