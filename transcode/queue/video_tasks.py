@@ -18,7 +18,7 @@ LOG = logging.getLogger(__name__)
 
 @dataclass
 class Task:
-    """A queue item owns a snapshot of settings taken when it was added."""
+    """A queue item stores settings rebound before an idle conversion starts."""
 
     identifier: str
     source: Path
@@ -45,7 +45,7 @@ class Task:
 
 @dataclass(frozen=True)
 class ConversionSettings:
-    """Validated options captured before an asynchronous import begins."""
+    """Validated controls for import discovery or a worker about to start."""
 
     codec: str
     encoder: str

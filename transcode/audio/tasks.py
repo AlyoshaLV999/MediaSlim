@@ -17,7 +17,7 @@ LOG = logging.getLogger(__name__)
 
 @dataclass
 class AudioTask:
-    """A source file and its immutable encoding settings plus mutable queue state."""
+    """A source file with settings bound when an idle worker starts."""
 
     identifier: str
     source: Path

@@ -113,7 +113,7 @@ class AudioInfo:
 
 @dataclass(frozen=True)
 class AudioOptions:
-    """Immutable controls captured when the audio file joins the queue."""
+    """Immutable options bound to an audio worker when conversion begins."""
 
     format_key: str
     sample_rate: int | None

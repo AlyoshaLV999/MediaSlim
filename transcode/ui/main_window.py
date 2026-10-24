@@ -26,7 +26,8 @@ from transcode.image.core import IMAGE_EXTENSIONS
 from transcode.config.presets import METHOD_PRESETS
 from transcode.ui.queue_outcome import QueueOutcomeWidget
 from transcode.queue.state import load_queue, media_fields, save_queue, saved_result
-from transcode.video.resume import checkpoint_directory, checkpoint_progress, discard_checkpoint
+from transcode.video.resume import (checkpoint_directory, checkpoint_progress,
+                                    checkpoint_media_seconds, discard_checkpoint)
 from transcode.config.settings import data_directory, export_log, load_settings, save_settings, setup_logging
 
 LOG = logging.getLogger(__name__)
@@ -451,7 +452,7 @@ class MainWindow(MainWindowPages, QMainWindow):
         self.output_panel.set_busy(bool(self.active) or bool(self.audio_panel.active) or bool(self.image_panel.active))
 
     def _read_conversion_settings(self) -> ConversionSettings:
-        """Validate user input before any task is added to the queue."""
+        """Validate the current controls for an import or a worker about to start."""
         codec = self._codec_name()
         encoder = METHOD_PRESETS[self._method_key()].encoder(codec)
         preset = self.speed_preset.currentText()
@@ -479,8 +480,6 @@ class MainWindow(MainWindowPages, QMainWindow):
             container=resolve_video_container(options.container, path), media=info,
         )
         self._insert_task(task, image)
-        if self.skip_matching_codec and self._can_skip_codec(task):
-            self._skip_matching_tasks([task])
         self._refresh_actions()
 
     def _insert_task(self, task: Task, image: bytes = b"") -> None:
@@ -621,7 +620,7 @@ class MainWindow(MainWindowPages, QMainWindow):
         self.skip_matching_codec = enabled
         self._save_settings()
         if enabled:
-            self._skip_matching_tasks(self._selected() or self.tasks)
+            self._schedule()
 
     def _can_skip_codec(self, task: Task) -> bool:
         return (task.status in {"待开始", "正在排队", "已暂停"} and
@@ -629,7 +628,7 @@ class MainWindow(MainWindowPages, QMainWindow):
                 task.container == task.source.suffix.lower().lstrip(".") and
                 is_target_codec(task.media.codec, task.codec))
 
-    def _skip_matching_tasks(self, candidates: list[Task]) -> int:
+    def _skip_matching_tasks(self, candidates: list[Task], *, reschedule: bool = True) -> int:
         """Mark only idle same-codec tasks skipped; never interrupt active work."""
         skipped = 0
         for task in list(candidates):
@@ -645,7 +644,8 @@ class MainWindow(MainWindowPages, QMainWindow):
                 skipped += 1
         if skipped:
             self.statusBar().showMessage(f"已跳过 {skipped} 个与目标编码相同的待处理任务")
-            self._schedule()
+            if reschedule:
+                self._schedule()
         return skipped
 
     def _start_selected(self) -> None:
@@ -669,9 +669,6 @@ class MainWindow(MainWindowPages, QMainWindow):
             task.ready = True
             task.status = "待归档"
             self._update_row(task)
-            return
-        if self.skip_matching_codec and self._can_skip_codec(task):
-            self._skip_matching_tasks([task])
             return
         worker = self.active.get(task.identifier)
         if worker:
@@ -727,6 +724,41 @@ class MainWindow(MainWindowPages, QMainWindow):
             if task is None:
                 break
             archive_only = task.status == "待归档"
+            if not archive_only:
+                try:
+                    options = self._read_conversion_settings()
+                    target_container = resolve_video_container(options.container, task.source)
+                except (OSError, ValueError) as error:
+                    for pending in self.tasks:
+                        if pending.ready and pending.status == "正在排队":
+                            pending.ready, pending.status = False, "待开始"
+                            self._update_row(pending)
+                    self.statusBar().showMessage(f"视频参数无效：{error}")
+                    break
+                if self.skip_matching_codec and target_container == task.source.suffix.lower().lstrip(".") and is_target_codec(task.media.codec, options.codec):
+                    task.codec, task.container = options.codec, target_container
+                    self._skip_matching_tasks([task], reschedule=False)
+                    continue
+                previous = (task.codec, task.encoder, task.crf, task.preset, task.fps,
+                            task.max_bitrate, task.container)
+                current = (options.codec, options.encoder, options.crf, options.preset,
+                           options.fps, options.max_bitrate, target_container)
+                if previous != current:
+                    try:
+                        had_progress = checkpoint_media_seconds("video", task.identifier) > 0
+                        discard_checkpoint("video", task.identifier)
+                    except (OSError, ValueError) as error:
+                        task.ready, task.status = False, "失败"
+                        self.statusBar().showMessage(f"无法重置 {task.source.name} 的旧参数检查点：{error}")
+                        self._update_row(task)
+                        continue
+                    task.progress = 0
+                    if had_progress:
+                        self.statusBar().showMessage(f"{task.source.name}：参数已变更，将从头重新转换")
+                (task.codec, task.encoder, task.crf, task.preset, task.fps,
+                 task.max_bitrate, task.container) = current
+                task.output_dir = options.output_dir
+                task.auto_archive = options.auto_archive
             task.ready = False
             task.status = "归档中" if archive_only else "运行中"
             self._update_row(task)

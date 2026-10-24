@@ -72,7 +72,7 @@ class ImagePanel(QWidget):
             source.addWidget(widget)
         source.addStretch()
         layout.addLayout(source)
-        group = QGroupBox("图像输出参数 · 入队时保存，可在预设基础上调整")
+        group = QGroupBox("图像输出参数 · 待启动任务采用当前设置")
         options_layout = QVBoxLayout(group)
         first = QHBoxLayout()
         first.addWidget(QLabel("压缩预设"))
@@ -174,7 +174,7 @@ class ImagePanel(QWidget):
         self.effort.setEnabled(key != "jpeg")
 
     def settings(self) -> dict[str, object]:
-        """Return only current preferences; queued tasks retain their own options."""
+        """Return preferences; idle tasks adopt current values when a worker starts."""
         return {"image_preset": self.preset.currentData(), "image_format": self.format.currentData(),
                 "image_quality": self.quality.value(), "image_effort": self.effort.value(),
                 "image_lossless": self.lossless.isChecked(), "image_auto_archive": self.auto_archive.isChecked(),
@@ -245,9 +245,6 @@ class ImagePanel(QWidget):
     def _add(self, path: Path, info: ImageInfo, thumbnail: object,
              options: ImageOptions, auto_archive: bool) -> None:
         if path in self.task_ids:
-            return
-        if self.skip_matching.isChecked() and matches_output_format(path, options.format_key):
-            self.status_message.emit(f"已跳过同格式图像：{path.name}")
             return
         task = ImageTask(uuid4().hex, path, options, info, auto_archive)
         self._insert(task, thumbnail)
@@ -352,7 +349,8 @@ class ImagePanel(QWidget):
             outcome.show_result(task.output, task.message)
         else:
             outcome.progress_bar.setRange(0, 0 if task.status in {"运行中", "归档中"} else 100)
-            outcome.primary.set_full_text(task.message or task.status)
+            outcome.primary.set_full_text(task.message or (
+                "待开始 · 启动时采用当前参数" if task.status == "待开始" else task.status))
             outcome.secondary.hide()
             outcome.setCurrentIndex(0)
         remove = self.table.cellWidget(row, 4)
@@ -373,9 +371,7 @@ class ImagePanel(QWidget):
     def _skip_changed(self, enabled: bool) -> None:
         self.settings_changed.emit()
         if enabled:
-            for task in list(self.tasks):
-                if task.status in {"待开始", "正在排队", "已停止"} and matches_output_format(task.source, task.options.format_key):
-                    self._remove(task)
+            self._schedule()
 
     def _remove(self, task: ImageTask) -> bool:
         if task.identifier in self.active:
@@ -400,11 +396,13 @@ class ImagePanel(QWidget):
         self.status_message.emit(f"已移除 {count} 个图像队列条目")
 
     def _start(self, tasks: list[ImageTask]) -> None:
+        try:
+            self._options()
+        except (OSError, ValueError) as error:
+            self.status_message.emit(str(error))
+            return
         for task in tasks:
             if task.status not in {"待开始", "已停止", "失败", "输出已删除"}:
-                continue
-            if self.skip_matching.isChecked() and matches_output_format(task.source, task.options.format_key):
-                self._remove(task)
                 continue
             task.ready, task.status, task.output, task.message = True, "正在排队", None, ""
             self._update(task)
@@ -427,7 +425,25 @@ class ImagePanel(QWidget):
             task = next((task for task in self.tasks if task.ready and task.status == "正在排队"), None)
             if task is None:
                 break
+            try:
+                options = self._options()
+            except (OSError, ValueError) as error:
+                for pending in self.tasks:
+                    if pending.ready and pending.status == "正在排队":
+                        pending.ready, pending.status, pending.message = False, "待开始", str(error)
+                        self._update(pending)
+                self.status_message.emit(f"图像参数无效：{error}")
+                break
+            if self.skip_matching.isChecked() and matches_output_format(task.source, options.format_key):
+                self._remove(task)
+                self.status_message.emit(f"已跳过同格式图像：{task.source.name}")
+                continue
+            task.options = options
+            task.auto_archive = self.auto_archive.isChecked()
             task.ready, task.status = False, "运行中"
+            task.message = (f"{options.format_key.upper()} · "
+                            f"{'像素无损' if options.lossless else f'质量 {options.quality}'} · "
+                            f"强度 {options.effort}")
             worker = ImageWorker(task)
             self.active[task.identifier] = worker
             worker.state_changed.connect(self._state)

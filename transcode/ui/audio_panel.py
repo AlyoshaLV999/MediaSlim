@@ -26,7 +26,8 @@ from transcode.audio.core import (
 from transcode.media.info import format_media_size
 from transcode.ui.parallel_controls import parallelism_controls
 from transcode.queue.state import media_fields
-from transcode.video.resume import checkpoint_directory, checkpoint_progress
+from transcode.video.resume import (checkpoint_directory, checkpoint_progress,
+                                    checkpoint_media_seconds, discard_checkpoint)
 from transcode.ui.queue_outcome import QueueOutcomeWidget
 from transcode.ui.video_cell import VideoCellDelegate
 from transcode.audio.tasks import AudioTask, AudioImportThread, AudioWorker
@@ -147,7 +148,7 @@ class AudioPanel(QWidget):
         self.auto_archive = QPushButton("自动归档")
         self.auto_archive.setCheckable(True)
         self.auto_archive.setToolTip(
-            "加入队列时保存此选项；输出更小则替换源音频，"
+            "任务启动时读取此选项；输出更小则替换源音频，"
             "否则删除转码结果并保留源音频。"
         )
         self.max_parallel_tasks = QSpinBox()
@@ -170,7 +171,7 @@ class AudioPanel(QWidget):
         self.skip_matching.toggled.connect(self._set_skip_matching_format)
         self.max_parallel_tasks.valueChanged.connect(self._parallelism_changed)
 
-        settings = QGroupBox("音频输出参数 · 加入队列时生效")
+        settings = QGroupBox("音频输出参数 · 待启动任务采用当前设置")
         settings_layout = QVBoxLayout(settings)
         settings_layout.setSpacing(6)
         settings_layout.addWidget(QLabel("格式"))
@@ -490,8 +491,6 @@ class AudioPanel(QWidget):
             return
         task = AudioTask(uuid4().hex, path, options, info, auto_archive)
         self._insert_task(task)
-        if self.skip_matching_format_enabled and self._can_skip_format(task):
-            self._skip_matching_tasks([task])
 
     def _insert_task(self, task: AudioTask) -> None:
         """Paint an imported or restored task without changing its saved settings."""
@@ -639,7 +638,6 @@ class AudioPanel(QWidget):
         self.skip_matching_format_enabled = enabled
         self.settings_changed.emit()
         if enabled:
-            self._skip_matching_tasks(self._selected() or self.tasks)
             self._schedule()
 
     def _parallelism_changed(self, _value: int) -> None:
@@ -672,9 +670,6 @@ class AudioPanel(QWidget):
     def _start(self, tasks: list[AudioTask]) -> None:
         for task in list(tasks):
             if task.status not in {"待开始", "已暂停", "暂停中", "失败", "已停止", "输出已删除"}:
-                continue
-            if self.skip_matching_format_enabled and self._can_skip_format(task):
-                self._skip_matching_tasks([task])
                 continue
             worker = self.active.get(task.identifier)
             if worker:
@@ -724,6 +719,36 @@ class AudioPanel(QWidget):
                          if item.ready and item.status == "正在排队"), None)
             if not task:
                 break
+            try:
+                options = self._options()
+            except (ValueError, OSError) as error:
+                for pending in self.tasks:
+                    if pending.ready and pending.status == "正在排队":
+                        pending.ready, pending.status, pending.message = False, "待开始", str(error)
+                        self._update_row(pending)
+                self.status_message.emit(f"音频参数无效：{error}")
+                break
+            if self.skip_matching_format_enabled:
+                task.options = options
+                if self._can_skip_format(task):
+                    self._skip_matching_tasks([task])
+                    continue
+            old_encoding = (task.options.format_key, task.options.sample_rate,
+                            task.options.bitrate_kbps)
+            new_encoding = (options.format_key, options.sample_rate, options.bitrate_kbps)
+            if old_encoding != new_encoding:
+                try:
+                    had_progress = checkpoint_media_seconds("audio", task.identifier) > 0
+                    discard_checkpoint("audio", task.identifier)
+                except (OSError, ValueError) as error:
+                    task.ready, task.status, task.message = False, "失败", f"无法重置旧参数检查点：{error}"
+                    self._update_row(task)
+                    continue
+                task.progress = 0
+                if had_progress:
+                    self.status_message.emit(f"{task.source.name}：参数已变更，将从头重新转换")
+            task.options = options
+            task.auto_archive = self.auto_archive.isChecked()
             task.ready = False
             task.status = "运行中"
             self._update_row(task)

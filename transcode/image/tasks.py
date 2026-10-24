@@ -37,7 +37,7 @@ def read_thumbnail(path: Path) -> QImage:
 
 @dataclass
 class ImageTask:
-    """Immutable encoding snapshot with UI-owned queue status."""
+    """A queue entry whose settings are rebound before each worker launch."""
 
     identifier: str
     source: Path

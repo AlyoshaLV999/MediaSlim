@@ -214,7 +214,7 @@ class MainWindowPages:
         self.auto_archive = QPushButton("自动归档")
         self.auto_archive.setCheckable(True)
         self.auto_archive.setToolTip(
-            "加入队列时保存此选项；转码后若文件更小则替换源视频，"
+            "任务启动时读取此选项；转码后若文件更小则替换源视频，"
             "否则删除转码结果并保留源视频。"
         )
         self.max_parallel_tasks = QSpinBox()
