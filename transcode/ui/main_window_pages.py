@@ -13,6 +13,8 @@ from PySide6.QtWidgets import (
 )
 
 from transcode.ui.audio_panel import AudioPanel
+from transcode.ui.image_panel import ImagePanel
+from transcode.ui.compare.image import ImageCompareWidget
 
 try:
     from transcode.ui.compare.panel import ComparePanel
@@ -32,25 +34,41 @@ except ImportError as error:
             self.source_path: Path | None = None
             self.output_path: Path | None = None
             self.is_audio = False
+            self.is_image = False
+            self.source_path = self.output_path = None
+            self.image_compare = ImageCompareWidget()
             self.status = QLabel("音视频对比需要完整的 PySide6 QtMultimedia 组件。")
             self.status.setWordWrap(True)
             self.fullscreen_button = QPushButton("全屏不可用")
             self.fullscreen_button.setEnabled(False)
             layout = QVBoxLayout(self)
             layout.addWidget(self.status)
+            layout.addWidget(self.image_compare)
+            self.image_compare.hide()
             layout.addStretch()
 
         def load_pair(self, source: Path, output: Path, fps: float | None = None) -> None:
-            self.status.setText("音视频对比需要完整的 PySide6 QtMultimedia 组件。")
+            if source.suffix.lower() in IMAGE_EXTENSIONS and output.suffix.lower() in IMAGE_EXTENSIONS:
+                self.source_path, self.output_path = source, output
+                self.is_image = True
+                self.status.hide()
+                self.image_compare.show()
+                self.image_compare.load_pair(source, output)
+            else:
+                self.status.setText("音视频对比需要完整的 PySide6 QtMultimedia 组件。")
 
         def pause(self) -> None:
             pass
 
         def clear(self) -> None:
-            pass
+            self.image_compare.clear()
+            self.image_compare.hide()
+            self.status.show()
+            self.source_path = self.output_path = None
+            self.is_image = False
 
-        def shutdown(self) -> None:
-            pass
+        def shutdown(self) -> bool:
+            return self.image_compare.shutdown()
 
 from transcode.video.core import DEFAULT_CRF, DEFAULT_PRESET, VIDEO_PROFILES
 from transcode.config.presets import METHOD_PRESETS
@@ -58,6 +76,7 @@ from transcode.ui.guide import REFERENCE_FFMPEG_VERSION, guide_markdown
 from transcode.ui.output_view import OutputPanel
 from transcode.ui.parallel_controls import parallelism_controls
 from transcode.ui.video_cell import VideoCellDelegate
+from transcode.image.core import IMAGE_EXTENSIONS
 
 
 class MainWindowPages:
@@ -74,12 +93,14 @@ class MainWindowPages:
         nav.addWidget(brand)
         tasks_button = QPushButton("视频队列")
         audio_button = QPushButton("音频任务")
+        image_button = QPushButton("图像转换")
         output_button = QPushButton("输出")
-        compare_button = QPushButton("音视频对比")
+        compare_button = QPushButton("转换对比")
         settings_button = QPushButton("设置与日志")
         guide_button = QPushButton("参数指南")
         tasks_button.setCheckable(True)
         audio_button.setCheckable(True)
+        image_button.setCheckable(True)
         output_button.setCheckable(True)
         compare_button.setCheckable(True)
         settings_button.setCheckable(True)
@@ -87,12 +108,14 @@ class MainWindowPages:
         tasks_button.setChecked(True)
         tasks_button.clicked.connect(lambda: self.pages.setCurrentIndex(0))
         audio_button.clicked.connect(lambda: self.pages.setCurrentIndex(5))
+        image_button.clicked.connect(lambda: self.pages.setCurrentIndex(6))
         output_button.clicked.connect(lambda: self.pages.setCurrentIndex(1))
         compare_button.clicked.connect(lambda: self.pages.setCurrentIndex(2))
         settings_button.clicked.connect(lambda: self.pages.setCurrentIndex(3))
         guide_button.clicked.connect(lambda: self.pages.setCurrentIndex(4))
         nav.addWidget(tasks_button)
         nav.addWidget(audio_button)
+        nav.addWidget(image_button)
         nav.addWidget(output_button)
         nav.addWidget(compare_button)
         nav.addWidget(guide_button)
@@ -125,11 +148,19 @@ class MainWindowPages:
         self.audio_panel.output_changed.connect(self._refresh_comparison_pairs)
         self.audio_panel.queue_changed.connect(self._refresh_comparison_pairs)
         self.pages.addWidget(self.audio_panel)
+        self.image_panel = ImagePanel(self.output_panel.directory)
+        self.image_panel.status_message.connect(self.statusBar().showMessage)
+        self.image_panel.sources_changed.connect(self._sync_output_sources)
+        self.image_panel.activity_changed.connect(self._sync_output_busy)
+        self.image_panel.output_changed.connect(self._refresh_comparison_pairs)
+        self.image_panel.queue_changed.connect(self._refresh_comparison_pairs)
+        self.pages.addWidget(self.image_panel)
         escape = QShortcut(QKeySequence("Escape"), self)
         escape.activated.connect(self._leave_compare_fullscreen)
         def navigate(index: int) -> None:
             tasks_button.setChecked(index == 0)
             audio_button.setChecked(index == 5)
+            image_button.setChecked(index == 6)
             output_button.setChecked(index == 1)
             compare_button.setChecked(index == 2)
             settings_button.setChecked(index == 3)

@@ -22,6 +22,7 @@ from transcode.video.core import (
     resolve_encoder_preset, resolve_video_container,
 )
 from transcode.media.info import VideoInfo, media_badges
+from transcode.image.core import IMAGE_EXTENSIONS
 from transcode.config.presets import METHOD_PRESETS
 from transcode.ui.queue_outcome import QueueOutcomeWidget
 from transcode.queue.state import load_queue, media_fields, save_queue, saved_result
@@ -60,6 +61,7 @@ class MainWindow(MainWindowPages, QMainWindow):
         self._queue_save_timer.setInterval(750)
         self._queue_save_timer.timeout.connect(self._save_queue)
         self.audio_panel.queue_changed.connect(self._queue_changed)
+        self.image_panel.queue_changed.connect(self._queue_changed)
         try:
             settings = load_settings()
         except (OSError, ValueError) as error:
@@ -104,9 +106,11 @@ class MainWindow(MainWindowPages, QMainWindow):
             else 1
         )
         self.audio_panel.restore_settings(settings)
+        self.image_panel.restore_settings(settings)
         self.auto_archive.toggled.connect(self._save_settings)
         self.max_parallel_tasks.valueChanged.connect(self._parallelism_changed)
         self.audio_panel.settings_changed.connect(self._save_settings)
+        self.image_panel.settings_changed.connect(self._save_settings)
         self._restore_queue()
         self._refresh_actions()
         self._refresh_advice()
@@ -118,7 +122,8 @@ class MainWindow(MainWindowPages, QMainWindow):
     def _save_queue(self) -> bool:
         """Persist both queues before discarding any completed checkpoint."""
         try:
-            save_queue([asdict(task) for task in self.tasks], self.audio_panel.export_queue())
+            save_queue([asdict(task) for task in self.tasks], self.audio_panel.export_queue(),
+                       self.image_panel.export_queue())
         except (OSError, TypeError, ValueError) as error:
             LOG.exception("Cannot save task queues")
             self.statusBar().showMessage(f"保存任务队列失败：{error}")
@@ -144,7 +149,7 @@ class MainWindow(MainWindowPages, QMainWindow):
     def _restore_queue(self) -> None:
         """Recreate saved rows while treating interrupted workers as paused tasks."""
         try:
-            video, audio = load_queue()
+            video, audio, image = load_queue(include_images=True)
         except (OSError, ValueError) as error:
             LOG.warning("Cannot restore queues: %s", error)
             self.statusBar().showMessage(f"无法读取已保存队列：{error}")
@@ -209,13 +214,14 @@ class MainWindow(MainWindowPages, QMainWindow):
                 except (KeyError, TypeError, ValueError, OSError) as error:
                     LOG.warning("Skipping invalid saved video task: %s", error)
             self.audio_panel.restore_queue(audio)
+            self.image_panel.restore_queue(image)
         finally:
             self._loading_queue = False
         self._sync_output_sources()
         self._refresh_comparison_pairs()
-        if self.tasks or self.audio_panel.tasks:
-            self.statusBar().showMessage("已恢复音视频任务队列；点击开始可续做未完成的转换")
-        if len(self.tasks) + len(self.audio_panel.tasks) < len(video) + len(audio):
+        if self.tasks or self.audio_panel.tasks or self.image_panel.tasks:
+            self.statusBar().showMessage("已恢复转换任务队列；点击开始可重启未完成的任务")
+        if len(self.tasks) + len(self.audio_panel.tasks) + len(self.image_panel.tasks) < len(video) + len(audio) + len(image):
             self._queue_changed()
 
     def _output_deleted(self, path: Path) -> None:
@@ -228,6 +234,7 @@ class MainWindow(MainWindowPages, QMainWindow):
                 task.status = "输出已删除"
                 self._update_row(task)
         self.audio_panel.output_deleted(path)
+        self.image_panel.output_deleted(path)
         self._refresh_comparison_pairs()
 
     def _release_comparison_file(self, path: Path) -> None:
@@ -250,11 +257,17 @@ class MainWindow(MainWindowPages, QMainWindow):
                     task.output.is_file() and task.source.is_file() and
                     task.output != task.source):
                 pairs[task.output] = task.source
-        if (self.compare_panel.is_audio and self.compare_panel.output_path is not None and
+        for task in self.image_panel.tasks:
+            if (task.output is not None and task.status == "已完成" and
+                    task.output.is_file() and task.source.is_file() and task.output != task.source):
+                pairs[task.output] = task.source
+        if ((self.compare_panel.is_audio or self.compare_panel.is_image) and self.compare_panel.output_path is not None and
                 pairs.get(self.compare_panel.output_path) != self.compare_panel.source_path):
             self.compare_panel.clear()
-            self.compare_panel.status.setText("音频任务已变更，对比播放已关闭。")
-        self.output_panel.set_pairs(pairs if COMPARE_AVAILABLE else {})
+            self.compare_panel.status.setText("任务已变更，对比已关闭。")
+        self.output_panel.set_pairs(pairs if COMPARE_AVAILABLE else {
+            output: source for output, source in pairs.items() if output.suffix.lower() in IMAGE_EXTENSIONS
+        })
 
     def _open_comparison(self, source: Path, output: Path) -> None:
         video_task = next((item for item in self.tasks if item.source == source and
@@ -263,8 +276,11 @@ class MainWindow(MainWindowPages, QMainWindow):
         audio_task = next((item for item in self.audio_panel.tasks if
                            item.source == source and item.output == output and
                            item.status == "已完成"), None)
-        if (not (video_task or audio_task) or not source.is_file() or not output.is_file()
-                or not COMPARE_AVAILABLE):
+        image_task = next((item for item in self.image_panel.tasks if
+                           item.source == source and item.output == output and
+                           item.status == "已完成"), None)
+        if (not (video_task or audio_task or image_task) or not source.is_file() or not output.is_file()
+                or (not COMPARE_AVAILABLE and not image_task)):
             self.statusBar().showMessage("源文件或转换后文件已不存在，请刷新输出页")
             self._refresh_comparison_pairs()
             return
@@ -427,12 +443,12 @@ class MainWindow(MainWindowPages, QMainWindow):
             self.statusBar().showMessage("输出目录已应用；新加入的音频和视频任务将使用此目录")
 
     def _sync_output_sources(self) -> None:
-        """Protect source files from both queues in the shared output browser."""
-        self.output_panel.set_sources(self.task_ids | self.audio_panel.task_ids)
+        """Protect source files from all queues in the shared output browser."""
+        self.output_panel.set_sources(self.task_ids | self.audio_panel.task_ids | self.image_panel.task_ids)
 
     def _sync_output_busy(self) -> None:
         """Block output deletion while either queue owns a running process."""
-        self.output_panel.set_busy(bool(self.active) or bool(self.audio_panel.active))
+        self.output_panel.set_busy(bool(self.active) or bool(self.audio_panel.active) or bool(self.image_panel.active))
 
     def _read_conversion_settings(self) -> ConversionSettings:
         """Validate user input before any task is added to the queue."""
@@ -819,6 +835,7 @@ class MainWindow(MainWindowPages, QMainWindow):
                 "skip_matching_codec": self.skip_matching_codec,
                 "video_max_parallel_tasks": self.max_parallel_tasks.value(),
                 **self.audio_panel.settings(),
+                **self.image_panel.settings(),
             })
             return True
         except OSError as error:
@@ -837,7 +854,7 @@ class MainWindow(MainWindowPages, QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._closing = True
-        if self.active or self.audio_panel.active:
+        if self.active or self.audio_panel.active or self.image_panel.active:
             workers = list(self.active.values())
             for worker in workers:
                 worker.control.cancel()
@@ -866,8 +883,17 @@ class MainWindow(MainWindowPages, QMainWindow):
             event.ignore()
             self.statusBar().showMessage("正在等待音频任务结束，请稍后重试退出")
             return
+        if not self.image_panel.shutdown():
+            self._closing = False
+            event.ignore()
+            self.statusBar().showMessage("正在等待图像任务结束，请稍后重试退出")
+            return
         QApplication.processEvents()
-        self.compare_panel.shutdown()
+        if not self.compare_panel.shutdown():
+            self._closing = False
+            event.ignore()
+            self.statusBar().showMessage("正在等待对比预览结束，请稍后重试退出")
+            return
         self._save_settings()
         self._queue_save_timer.stop()
         if not self._save_queue():

@@ -3,7 +3,7 @@
 from PySide6.QtWidgets import QHBoxLayout, QSpinBox, QToolButton, QWidget
 
 
-def parallelism_controls(spinbox: QSpinBox) -> QWidget:
+def parallelism_controls(spinbox: QSpinBox, label: str = "最大并发数") -> QWidget:
     """Keep step buttons outside the editable field so either arrow can be clicked."""
     container = QWidget()
     row = QHBoxLayout(container)
@@ -14,8 +14,8 @@ def parallelism_controls(spinbox: QSpinBox) -> QWidget:
     spinbox.setFixedWidth(52)
     row.addWidget(spinbox)
     for symbol, label, step, limit in (
-        ("▲", "增加最大并发数", spinbox.stepUp, spinbox.maximum),
-        ("▼", "减少最大并发数", spinbox.stepDown, spinbox.minimum),
+        ("▲", f"增加{label}", spinbox.stepUp, spinbox.maximum),
+        ("▼", f"减少{label}", spinbox.stepDown, spinbox.minimum),
     ):
         button = QToolButton(container)
         button.setText(symbol)

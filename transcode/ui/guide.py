@@ -1,6 +1,7 @@
 """Offline parameter guide generated from the same method presets as the UI."""
 
 from transcode.config.presets import METHOD_PRESETS
+from transcode.image.presets import IMAGE_PRESETS
 
 
 # User-provided Windows full-build inventory (README.txt); runtime checks still apply.
@@ -14,6 +15,11 @@ def guide_markdown() -> str:
         f"| {preset.speed} | {preset.h265_quality} / {preset.av1_quality} "
         f"| {preset.description} |"
         for preset in METHOD_PRESETS.values()
+    )
+    image_methods = "\n".join(
+        f"| {preset.label} | {preset.format_key.upper()} | {preset.quality} | {preset.effort} | "
+        f"{'是' if preset.lossless else '否'} | {preset.description} |"
+        for preset in IMAGE_PRESETS.values()
     )
     return f"""# 参数指南
 
@@ -68,11 +74,28 @@ def guide_markdown() -> str:
 
 两个选项行的颜色从浅绿（低值）、常用绿色逐渐到红色（高值），**仅表示数值大小，不代表质量评分**；选中项另有加粗边框。格式不支持的档位不可点，自定义输入也会在加入队列前校验。
 
+## 图像：预设与像素校验
+
+预设会一次写入**格式、质量、编码强度、像素无损**四项；之后可逐项调整。入队时固定参数快照，修改控件不改变已有任务。请用代表性的照片、截图、透明图像分别试转；**文件缩小幅度无法按固定百分比保证**，有损格式的细节损失也因素材而异。
+
+| 预设 | 格式 | 质量 | 强度 | 像素无损 | 压缩效果与质量损失 |
+|:--|:--|--:|--:|:--:|:--|
+{image_methods}
+
+| 自定义参数 | 效果与限制 |
+|:--|:--|
+| 质量 1–100 | 用于 JPEG XL、WebP、JPEG 的有损编码；越低通常越小，但纹理、边缘和文字更容易受损。无损或 PNG 模式不使用质量数值。不同格式的质量数字不能横向比较。 |
+| 编码强度 1–9 | JPEG XL / PNG / WebP 中越高通常越慢，压缩效率可能提高；JPEG 不使用此数值。 |
+| 像素无损 | JPEG XL、PNG、WebP 支持；编码后解码并与源图第一帧的像素逐字节校验，通过才发布。普通 JPEG 不支持。原文件的 EXIF、ICC、动画和附带元数据并非像素数据，不能保证保留；只处理首帧。 |
+| 跳过同格式 | 按源扩展名和目标扩展名一致跳过，适用于避免重复转换；同格式内部的参数不会再次比较。 |
+
+JPEG XL 需要运行时 FFmpeg 构建提供 `libjxl` 编码器。图像对比在输出页选择“对比”后进入“转换对比”，滚轮同步缩放，拖动同步平移，高倍率自动显示像素网格。两侧以相同的归一化区域显示；不同尺寸图像按比例对齐。较大的图像解码消耗内存，超过 2400 万像素的对比预览会提示不支持。Qt 无法读取的 JPEG XL 图像会尝试通过 FFmpeg 解码供预览。
+
 ## 输出、归档与队列
 
 | 选项 | 行为与结果 |
 |:--|:--|
-| 统一输出目录 | 音频和视频都使用“输出”页的路径。导入时保存路径，之后修改只影响新任务；该页列出当前目录中的视频和音频文件 |
+| 统一输出目录 | 音频、视频和图像都使用“输出”页的路径。导入时保存路径，之后修改只影响新任务；该页列出当前目录中的三类文件 |
 | 视频 / 音频自动归档 | 在各自任务页打开“自动归档”后，新加入队列的任务在校验输出后比较大小：输出更小则在源目录替换源文件，输出不小于源文件则删除转码结果、保留源文件。不同容器采用正确的输出扩展名；目标已存在时另选名称，避免覆盖无关文件。关闭开关则输出留在统一目录，不改动源文件 |
 | 归档失败 | 若源文件在转码期间发生变化或文件操作失败，尽量保留源文件与已完成的输出，并在任务结果中给出原因 |
 | 对比与删除 | 输出页为有对应源文件的视频和已完成的音频提供对比；音频支持 S 独奏、在音轨或差异图上拖动游标定位、波形/频谱切换、Ctrl + 滚轮缩放及同步频段差异热图。永久删除前会再次核对文件，运行中的任务和队列源文件受到保护 |

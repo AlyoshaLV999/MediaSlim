@@ -23,7 +23,7 @@ def _json_value(value: Any) -> Any:
     return value
 
 
-def save_queue(video: list[dict], audio: list[dict]) -> None:
+def save_queue(video: list[dict], audio: list[dict], image: list[dict] | None = None) -> None:
     """Replace the previous queues atomically after flushing the new snapshot."""
     path = data_directory() / "queue.json"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -31,7 +31,7 @@ def save_queue(video: list[dict], audio: list[dict]) -> None:
     try:
         with temporary.open("w", encoding="utf-8") as stream:
             json.dump({"version": 1, "video": _json_value(video),
-                       "audio": _json_value(audio)}, stream, ensure_ascii=False)
+                       "audio": _json_value(audio), "image": _json_value(image or [])}, stream, ensure_ascii=False)
             stream.flush()
             os.fsync(stream.fileno())
         temporary.replace(path)
@@ -39,19 +39,21 @@ def save_queue(video: list[dict], audio: list[dict]) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def load_queue() -> tuple[list[dict], list[dict]]:
-    """Read a saved queue; reject malformed top-level data before modifying UI state."""
+def load_queue(include_images: bool = False) -> tuple[list[dict], list[dict]] | tuple[list[dict], list[dict], list[dict]]:
+    """Read saved queues; the default two-queue return keeps older callers compatible."""
     path = data_directory() / "queue.json"
     if not path.exists():
-        return [], []
+        return ([], [], []) if include_images else ([], [])
     with path.open(encoding="utf-8") as stream:
         saved = json.load(stream)
     if (not isinstance(saved, dict) or type(saved.get("version")) is not int
             or saved["version"] != 1
             or not isinstance(saved.get("video"), list)
-            or not isinstance(saved.get("audio"), list)):
+            or not isinstance(saved.get("audio"), list)
+            or not isinstance(saved.get("image", []), list)):
         raise ValueError("队列文件格式无效")
-    return saved["video"], saved["audio"]
+    return (saved["video"], saved["audio"], saved.get("image", [])) if include_images else (
+        saved["video"], saved["audio"])
 
 
 def media_fields(record: object, media_type: type) -> dict:

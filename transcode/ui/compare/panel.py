@@ -13,6 +13,8 @@ from PySide6.QtWidgets import (
 )
 
 from transcode.audio.core import AUDIO_EXTENSIONS
+from transcode.image.core import IMAGE_EXTENSIONS
+from transcode.ui.compare.image import ImageCompareWidget
 from transcode.ui.compare.plot import AudioPlot
 from transcode.audio.visualization import (
     AnalysisCancelled, AudioAnalyzer, AudioAnalysis, BAND_COUNT, FRAME_SAMPLES,
@@ -100,6 +102,7 @@ class ComparePanel(QWidget):
         self.last_frame_end_us = -1
         self.recent_frame_times: deque[int] = deque(maxlen=240)
         self.is_audio = False
+        self.is_image = False
         self._analysis_worker: AudioAnalysisThread | None = None
         self._detail_worker: AudioAnalysisThread | None = None
         self._analysis_workers: set[AudioAnalysisThread] = set()
@@ -114,9 +117,12 @@ class ComparePanel(QWidget):
         self._follow_playhead = True
         layout = QVBoxLayout(self)
         layout.setSpacing(8)
-        self.title = QLabel("音视频对比")
+        self.title = QLabel("转换对比")
         self.title.setStyleSheet("font-size: 18px; font-weight: 650;")
         layout.addWidget(self.title)
+        self.image_compare = ImageCompareWidget()
+        self.image_compare.hide()
+        layout.addWidget(self.image_compare, 1)
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.source_player = QMediaPlayer(self)
         self.output_player = QMediaPlayer(self)
@@ -179,7 +185,9 @@ class ComparePanel(QWidget):
         self.slider.sliderReleased.connect(self._finish_drag)
         self.slider.valueChanged.connect(self._preview_position)
         layout.addWidget(self.slider)
-        controls = QHBoxLayout()
+        self.controls_host = QWidget()
+        controls = QHBoxLayout(self.controls_host)
+        controls.setContentsMargins(0, 0, 0, 0)
         controls.setSpacing(6)
         self.play_button = QPushButton("▶ 播放")
         self.previous_button = QPushButton("◀ 上一帧")
@@ -202,7 +210,7 @@ class ComparePanel(QWidget):
                        self.time_label):
             controls.addWidget(widget)
         controls.addStretch()
-        layout.addLayout(controls)
+        layout.addWidget(self.controls_host)
         self.status = QLabel("请从输出页选择“对比”。")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
@@ -256,6 +264,22 @@ class ComparePanel(QWidget):
         if (source == output or not source.is_file() or not output.is_file()):
             self.status.setText("源文件或输出文件不存在，无法对比。")
             return
+        self.is_image = (source.suffix.lower() in IMAGE_EXTENSIONS and
+                         output.suffix.lower() in IMAGE_EXTENSIONS)
+        if self.is_image:
+            self.source_path, self.output_path = source, output
+            self.splitter.hide()
+            self.audio_host.hide()
+            self.image_compare.show()
+            self.image_compare.load_pair(source, output)
+            self.slider.hide()
+            self.controls_host.hide()
+            self.status.hide()
+            return
+        self.image_compare.hide()
+        self.slider.show()
+        self.controls_host.show()
+        self.status.show()
         self.is_audio = (source.suffix.lower() in AUDIO_EXTENSIONS and
                          output.suffix.lower() in AUDIO_EXTENSIONS)
         self.splitter.setVisible(not self.is_audio)
@@ -453,6 +477,12 @@ class ComparePanel(QWidget):
     def clear(self) -> None:
         """Release both media handles when the comparison is replaced or closed."""
         self.pause()
+        self.image_compare.clear()
+        if self.is_image:
+            self.image_compare.hide()
+            self.slider.hide()
+            self.controls_host.hide()
+            self.status.show()
         if self._analysis_worker:
             self._analysis_worker.cancel()
             self._analysis_worker = None
@@ -473,6 +503,7 @@ class ComparePanel(QWidget):
         self.last_frame_start_us = self.last_frame_end_us = -1
         self.recent_frame_times.clear()
         self.is_audio = False
+        self.is_image = False
         self._view_duration = 0.0
         self._follow_playhead = True
         for plot in (self.source_plot, self.output_plot, self.difference_plot):
@@ -615,10 +646,14 @@ class ComparePanel(QWidget):
             self.pause()
             self.status.setText(f"{side}播放失败：{message or '媒体后端不支持该文件或编码'}")
 
-    def shutdown(self) -> None:
+    def shutdown(self) -> bool:
         self.clear()
+        image_stopped = self.image_compare.shutdown()
         for worker in tuple(self._analysis_workers):
             worker.cancel()
+        audio_stopped = True
         for worker in tuple(self._analysis_workers):
             if not worker.wait(12000):
                 LOG.error("Audio analyzer failed to stop promptly for %s", worker.paths)
+                audio_stopped = False
+        return image_stopped and audio_stopped

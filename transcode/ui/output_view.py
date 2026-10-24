@@ -11,9 +11,10 @@ from PySide6.QtWidgets import (
 )
 
 from transcode.audio.core import AUDIO_EXTENSIONS
+from transcode.image.core import IMAGE_EXTENSIONS
 from transcode.video.core import VIDEO_EXTENSIONS, format_size
 
-OUTPUT_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
+OUTPUT_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS | IMAGE_EXTENSIONS
 
 
 LOG = logging.getLogger(__name__)
@@ -71,7 +72,7 @@ class OutputPanel(QWidget):
         path_row = QHBoxLayout()
         path_row.addWidget(QLabel("输出目录"))
         self.output_path = QLineEdit()
-        self.output_path.setPlaceholderText("选择视频和音频共用的输出目录")
+        self.output_path.setPlaceholderText("选择视频、音频和图像共用的输出目录")
         browse = QPushButton("浏览…")
         browse.clicked.connect(self._choose_output)
         apply = QPushButton("应用")
@@ -84,7 +85,7 @@ class OutputPanel(QWidget):
         path_row.addWidget(apply)
         path_row.addWidget(refresh)
         layout.addLayout(path_row)
-        self.hint = QLabel("当前目录的视频和音频文件")
+        self.hint = QLabel("当前目录的视频、音频和图像文件")
         layout.addWidget(self.hint)
         self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels(["文件", "大小", "对比", "操作"])
@@ -180,7 +181,7 @@ class OutputPanel(QWidget):
             delete.setEnabled(not self.busy and path.resolve() not in self.source_paths)
             delete.clicked.connect(lambda _checked=False, file=path: self._delete(file))
             self.table.setCellWidget(row, 3, delete)
-        self.hint.setText(f"当前目录的视频和音频文件：{len(items)} 个（不包含子目录）")
+        self.hint.setText(f"当前目录的视频、音频和图像文件：{len(items)} 个（不包含子目录）")
 
     def _scan_error(self, worker: OutputScanThread, message: str) -> None:
         try:

@@ -257,7 +257,8 @@ def _bounded_output_stem(stem: str, disambiguator: str, extension: str) -> str:
 
 
 def archive_audio_output(source: Path, output: Path,
-                         source_before: os.stat_result) -> tuple[str, Path | None, str]:
+                         source_before: os.stat_result,
+                         kind: str = "音频") -> tuple[str, Path | None, str]:
     """Keep only the smaller validated audio; never publish under the wrong suffix.
 
     A changed source aborts archiving and leaves the encoded output available.
@@ -317,7 +318,7 @@ def archive_audio_output(source: Path, output: Path,
     except OSError as error:
         LOG.warning("Cannot remove redundant audio output %s: %s", output, error)
         return "已归档", target, f"较小结果已归档到 {target}；多余的输出文件删除失败：{error}"
-    return "已归档", target, f"转码结果更小，已由 {target.name} 替换源音频"
+    return "已归档", target, f"转码结果更小，已由 {target.name} 替换源{kind}"
 
 
 AudioProgress = Callable[[float | None, float, float, float], None]
