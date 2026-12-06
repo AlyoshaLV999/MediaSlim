@@ -1,1 +1,1 @@
-"""Config components."""
+"""Compatibility package for :mod:`mediaslim.config`."""

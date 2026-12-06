@@ -1,1 +1,1 @@
-"""Video transcoding core and desktop interface."""
+"""Compatibility namespace for :mod:`mediaslim`."""

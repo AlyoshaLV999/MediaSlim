@@ -1,1 +1,1 @@
-"""Queue components."""
+"""Compatibility package for :mod:`mediaslim.queue`."""

@@ -1,1 +1,1 @@
-"""Media components."""
+"""Compatibility package for :mod:`mediaslim.media`."""

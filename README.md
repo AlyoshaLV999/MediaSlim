@@ -1,28 +1,69 @@
-# 视频转码初版
+# MediaSlim — 媒体瘦身与图像去重工作台
+
+**MediaSlim** 整合了原 `DISK_SPACE_CLEANER`（视频转码、音频转码、图像压缩、`video2sound.py` 视频音频提取）与 `PicMatch`（图像重复扫描、严格验证、人工审核与安全删重），提供统一的 PySide6 深青色极简桌面工作台与统一的用户数据存储。
+
+## 核心功能
+
+### 1. 媒体处理
+- **视频转码**：批量转换为 H.265 / AV1（支持 CPU `libx265`/`libsvtav1` 与 NVIDIA NVENC `hevc_nvenc`/`av1_nvenc`），支持场景预设、CRF/CQ、速度档、帧率上限、峰值码率上限、断点续传、智能压缩建议与自动归档。
+- **音频转码**：支持 MP3、AAC、Opus、Ogg Vorbis、FLAC、WAV，带可视化采样率/码率档位、断点续传与自动归档。
+- **音频提取**（整合自 `video2sound.py`）：从视频文件中无损分离音频流（容器不兼容时自动回退 AAC 192k），也支持输出 AAC / MP3 / OGG / FLAC；可选择保存在源文件同目录或共用输出目录，并在确认提取完成后按设置清理源视频（默认移入回收站）。
+- **图像压缩**：支持 JPEG XL、WebP、PNG、JPEG，提供预设与“像素无损”逐字节校验。
+
+### 2. 图像去重（PicMatch 引擎）
+- **重复扫描**：六阶段流水线（索引图像 → pHash / 颜色直方图指纹 → SQLite 缓存 → 候选检索 → SSIM/MAE/边缘/局部变化严格验证 → 保守两两安全分组）。
+- **去重审核**：支持并排大图交互式人工审核（缩放预览、只保留最大文件）或确认后自动删重（默认移入系统回收站，删除前再次核对文件大小与纳秒级修改时间）。
+
+### 3. 结果与工具
+- **输出管理**：统一管理共用输出目录文件，支持安全删除与快速发起对比。
+- **效果对比**：视频同步双画面播放、音频波形/频谱/频段差异热图、图像同步缩放与 4× 像素差分窗。
+- **参数指南 / 设置与日志**：内置参数说明、日志查看与一键导出、去重高级参数配置。
 
 ## 安装与启动
 
-使用 Python 3.10 或更高版本，安装系统 FFmpeg（`ffmpeg` 和 `ffprobe` 均需在 `PATH` 中）。
+需要 Python 3.10+ 及系统 FFmpeg（`ffmpeg` 与 `ffprobe` 需加入 `PATH`）。
 
 ```bash
-python -m pip install -r transcode/requirements.txt
+python -m pip install -r requirements.txt
+python app.py
+```
+
+兼容入口（无参数启动统一桌面端，带参数沿用原 CLI）：
+
+```bash
 python video_transcode.py
+python video_transcode.py --help
+python video2sound.py --help
 ```
 
-在项目根目录执行。带原有命令行参数时沿用 CLI，例如：
+## 用户数据与自动迁移
+
+| 平台 | 统一数据目录 |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\MediaSlim` |
+| macOS | `~/Library/Application Support/MediaSlim` |
+| Linux | `${XDG_DATA_HOME:-~/.local/share}/mediaslim` |
+
+目录下包含：
+- `data.db`：图像指纹索引与去重待审核数据库
+- `settings.json`：转码、提取与图像去重配置
+- `queue.json`：各模块任务队列快照
+- `checkpoints/`：音视频分段断点缓存
+- `logs/`：按次记录的运行日志及导出包
+
+**零丢失自动迁移**：首次启动 `MediaSlim` 时，如目标数据目录尚无对应文件，程序会自动从旧版 `%LOCALAPPDATA%\Picmatch`（通过只读 SQLite 在线备份并做 `PRAGMA quick_check` 校验）及 `%LOCALAPPDATA%\VideoTranscode` 导入已有数据库、配置、队列与断点缓存，并**原封不动保留旧目录文件**。
+
+## 目录结构
+
+- [app.py](app.py)：MediaSlim 统一桌面入口
+- [video_transcode.py](video_transcode.py)：原视频转码 CLI / 桌面兼容入口
+- [video2sound.py](video2sound.py)：视频音频提取 CLI 入口（复用 `mediaslim.audio.extract`）
+- `mediaslim/`：核心包（`storage.py`、`db/`、`config/`、`video/`、`audio/`、`image/`、`media/`、`queue/`、`dedupe/`、`ui/`）
+- `transcode/`：向后兼容的薄重导出垫片（指向 `mediaslim.*`）
+- `tests/`：单元测试与集成测试
+
+## 运行测试
 
 ```bash
-python video_transcode.py --path /path/to/video.mp4 --codec h265 --no-delete
+pytest -v
 ```
-
-`python video_transcode.py --help` 查看完整 CLI 参数；CLI 进度条可选装 `tqdm`。图形界面输出 H.265 或 AV1 编码的 MP4，支持场景预设、可编辑的 CRF、速度、帧率上限和峰值码率、队列、进度、暂停/恢复、停止、自动或手动归档，以及视频首帧附近的缩略图。AV1 的速度名称会转换为 libsvtav1 接受的数值 preset；CLI 也允许直接传入 0–13。
-
-## 队列与归档
-
-- 任务加入时固定编码、CRF、速度、帧率上限、峰值码率、输出目录和归档选项；更改控件只影响以后加入的任务。选场景会填入推荐值，之后可以逐项覆盖。帧率填 0 表示保持原帧率，峰值码率留空表示不限（设置的上限若高于源码率，会按原有规则跳过）。每次只转码一个任务。
-- 开始/暂停/停止操作针对所选任务；全部开始/全部暂停处理整条队列。暂停会暂停当前 FFmpeg 进程；停止清理未完成的输出文件。失败或停止的任务可以再次开始。
-- 默认勾选“保留原文件”。归档时只在输出更小且通过校验后移至源文件目录，保留原视频。若输出未变小，两个文件都会保留，转码结果留在临时输出目录并标记为未归档。若取消勾选，归档可能替换或删除原视频；输出未变小时会丢弃转码结果并保留原视频。
-- 未开启“自动归档”时，可选中已完成的任务执行“归档所选”。任务队列仅保留在本次运行内，设置和日志保存在用户数据目录，Windows 为 `%LOCALAPPDATA%/VideoTranscode`。
-- 无法读取封面、FFmpeg 未安装或缺少相应编码器时会显示任务或状态错误；封面失败不影响视频导入。关闭运行中的窗口会询问是否停止当前任务。
-
-项目根目录仅含 `video_transcode.py` 一个 Python 入口。核心代码位于 `transcode/`：`core.py` 负责媒体规则，`process.py` 负责转码和进程控制，`archive.py` 负责归档，`cli.py` 保留命令行流程，`gui.py` 负责界面和队列。

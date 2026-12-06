@@ -1,1 +1,1 @@
-"""Video components."""
+"""Compatibility package for :mod:`mediaslim.video`."""

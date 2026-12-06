@@ -1,1 +1,1 @@
-"""Ui components."""
+"""Compatibility package for :mod:`mediaslim.ui`."""

@@ -1,1 +1,1 @@
-"""Still-image conversion and queue components."""
+"""Compatibility package for :mod:`mediaslim.image`."""

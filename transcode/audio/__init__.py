@@ -1,1 +1,1 @@
-"""Audio components."""
+"""Compatibility package for :mod:`mediaslim.audio`."""
