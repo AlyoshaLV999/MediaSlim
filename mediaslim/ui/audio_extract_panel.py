@@ -10,17 +10,15 @@ from dataclasses import asdict
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QPoint, Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QButtonGroup,
     QCheckBox,
     QFileDialog,
-    QGroupBox,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
-    QMessageBox,
+    QMenu,
     QPushButton,
     QSpinBox,
     QTableWidget,
@@ -41,10 +39,22 @@ from mediaslim.audio.extract_tasks import (
 )
 from mediaslim.media.info import VideoInfo, format_media_size
 from mediaslim.queue.state import media_fields
+from mediaslim.ui.components import (
+    EmptyState,
+    FlowLayout,
+    PageHeader,
+    SegmentedControl,
+    SurfaceCard,
+    attach_table_empty_state,
+    confirm_destructive,
+    enable_file_drop,
+    remove_row_button,
+    setup_interactive_table,
+)
 from mediaslim.ui.parallel_controls import parallelism_controls
 from mediaslim.ui.queue_outcome import QueueOutcomeWidget
-from mediaslim.ui.theme import text_button, text_label
-from mediaslim.ui.video_cell import VideoCellDelegate
+from mediaslim.ui.theme import text_button
+from mediaslim.ui.video_cell import VideoCellDelegate, row_height_for_font
 from mediaslim.video.core import VIDEO_EXTENSIONS
 
 LOG = logging.getLogger(__name__)
@@ -92,83 +102,91 @@ class AudioExtractPanel(QWidget):
         self._closing = False
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 12, 16, 12)
-        layout.setSpacing(10)
+        layout.setContentsMargins(16, 10, 16, 10)
+        layout.setSpacing(8)
 
-        header = QVBoxLayout()
-        header.setSpacing(2)
-        header.addWidget(text_label("音频提取", "pageTitle"))
-        header.addWidget(
-            text_label(
+        layout.addWidget(
+            PageHeader(
+                "音频提取",
                 "从视频中无损分离音频流（不兼容时自动转码 AAC 192k），或指定目标格式批量导出。",
-                "muted",
-                wrap=True,
+                compact=True,
             )
         )
-        layout.addLayout(header)
 
-        source_row = QHBoxLayout()
-        source_row.setSpacing(8)
+        source_row = FlowLayout(h_spacing=8, v_spacing=6)
         self.add_files = text_button("添加视频", icon_name="add")
         self.add_folder = text_button("添加目录", icon_name="folder")
         self.recursive = QCheckBox("包括子目录")
+        self.recursive.setCursor(Qt.CursorShape.PointingHandCursor)
         self.max_parallel_tasks = QSpinBox()
         self.max_parallel_tasks.setRange(1, 16)
         self.max_parallel_tasks.setValue(4)
         self.max_parallel_tasks.setToolTip("最多同时运行的音频提取任务数；默认 4 个")
         self.max_parallel_tasks.setAccessibleName("音频提取最大并发数")
+
+        concurrency_box = QWidget()
+        concurrency_layout = QHBoxLayout(concurrency_box)
+        concurrency_layout.setContentsMargins(0, 0, 0, 0)
+        concurrency_layout.setSpacing(6)
+        concurrency_lbl = QLabel("并发数")
+        concurrency_lbl.setToolTip("最多同时运行的音频提取任务数；默认 4 个")
+        concurrency_layout.addWidget(concurrency_lbl)
+        concurrency_layout.addWidget(
+            parallelism_controls(self.max_parallel_tasks, "音频提取并发数")
+        )
+
         for widget in (
             self.add_files,
             self.add_folder,
             self.recursive,
-            QLabel("最大并发数"),
-            parallelism_controls(self.max_parallel_tasks, "音频提取并发数"),
+            concurrency_box,
         ):
             source_row.addWidget(widget)
-        source_row.addStretch(1)
         layout.addLayout(source_row)
 
-        options_box = QGroupBox("提取参数 · 待启动任务采用当前设置")
-        options_layout = QVBoxLayout(options_box)
-        options_layout.setSpacing(8)
+        options_card = SurfaceCard(
+            "提取参数 · 待启动任务采用当前设置",
+            margins=(12, 8, 12, 8),
+            spacing=6,
+        )
+        options_layout = options_card.body_layout
 
-        format_row = QHBoxLayout()
-        format_row.setSpacing(6)
-        format_row.addWidget(QLabel("输出格式"))
-        self.format_group = QButtonGroup(self)
-        self.format_buttons: dict[str, QPushButton] = {}
-        for index, (key, fmt) in enumerate(EXTRACT_FORMATS.items()):
-            button = QPushButton(fmt.label)
-            button.setCheckable(True)
-            button.setToolTip(fmt.description)
-            button.setProperty("format_key", key)
-            self.format_group.addButton(button, index)
-            self.format_buttons[key] = button
-            format_row.addWidget(button)
+        format_row = FlowLayout(h_spacing=8, v_spacing=6)
+        format_label = QLabel("输出格式")
+        format_row.addWidget(format_label)
+        self.format_segment = SegmentedControl(
+            [(key, fmt.label, fmt.description) for key, fmt in EXTRACT_FORMATS.items()],
+            wrap=True,
+        )
+        self.format_group = self.format_segment.group
+        self.format_buttons: dict[str, QPushButton] = self.format_segment.buttons
+        for key, btn in self.format_buttons.items():
+            btn.setProperty("format_key", key)
         self.format_buttons["copy"].setChecked(True)
-        format_row.addStretch(1)
+        format_row.addWidget(self.format_segment)
         options_layout.addLayout(format_row)
 
-        mode_row = QHBoxLayout()
-        mode_row.setSpacing(6)
-        mode_row.addWidget(QLabel("输出位置"))
-        self.output_mode_group = QButtonGroup(self)
-        self.mode_buttons: dict[str, QPushButton] = {}
-        for index, (key, label, tip) in enumerate((
-            ("alongside", "源文件同目录", "将提取的音频保存到每个源视频所在文件夹，与原视频同名"),
-            ("output_dir", "共用输出目录", "将提取的音频保存到“输出管理”页指定的共用目录"),
-        )):
-            button = QPushButton(label)
-            button.setCheckable(True)
-            button.setToolTip(tip)
-            button.setProperty("output_mode", key)
-            self.output_mode_group.addButton(button, index)
-            self.mode_buttons[key] = button
-            mode_row.addWidget(button)
+        mode_row = FlowLayout(h_spacing=8, v_spacing=6)
+        mode_label = QLabel("输出位置")
+        mode_row.addWidget(mode_label)
+        form_label_width = max(format_label.sizeHint().width(), mode_label.sizeHint().width())
+        format_label.setMinimumWidth(form_label_width)
+        mode_label.setMinimumWidth(form_label_width)
+        self.output_mode_segment = SegmentedControl(
+            [
+                ("alongside", "源文件同目录", "将提取的音频保存到每个源视频所在文件夹，与原视频同名"),
+                ("output_dir", "共用输出目录", "将提取的音频保存到“输出管理”页指定的共用目录"),
+            ],
+            wrap=True,
+        )
+        self.output_mode_group = self.output_mode_segment.group
+        self.mode_buttons: dict[str, QPushButton] = self.output_mode_segment.buttons
+        for key, btn in self.mode_buttons.items():
+            btn.setProperty("output_mode", key)
         self.mode_buttons["alongside"].setChecked(True)
-        mode_row.addStretch(1)
+        mode_row.addWidget(self.output_mode_segment)
         options_layout.addLayout(mode_row)
-        layout.addWidget(options_box)
+        layout.addWidget(options_card)
 
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(["序号", "源视频 · 音轨信息", "状态", "进度 / 输出位置", "操作"])
@@ -176,22 +194,34 @@ class AudioExtractPanel(QWidget):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(0, 52)
-        self.table.setColumnWidth(2, 96)
-        self.table.setColumnWidth(4, 48)
+        setup_interactive_table(
+            self.table,
+            column_widths={0: 52, 1: 280, 2: 96, 3: 280, 4: 54},
+            stretch_columns=(1, 3),
+        )
         self.table.setItemDelegateForColumn(1, VideoCellDelegate(self.table))
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._show_context_menu)
+
+        empty_add = text_button("添加视频", "primaryButton", "add")
+        empty_add.clicked.connect(self._choose_files)
+        empty_folder = text_button("添加目录", icon_name="folder")
+        empty_folder.clicked.connect(self._choose_folder)
+        empty_state = EmptyState(
+            "extract",
+            "音频提取队列为空",
+            "添加视频或目录以提取音频流，也可以直接将视频拖放到此处。",
+            [empty_add, empty_folder],
+        )
+        attach_table_empty_state(self.table, empty_state)
+        self.table.setMinimumHeight(max(180, empty_state.minimumSizeHint().height() + 42))
         layout.addWidget(self.table, 1)
 
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
-        self.start_selected = text_button("开始", "primaryButton")
-        self.stop_selected = text_button("停止")
-        self.start_all = text_button("全部开始")
-        self.stop_all = text_button("全部停止")
+        actions = FlowLayout(h_spacing=8, v_spacing=6)
+        self.start_selected = text_button("开始", "primaryButton", "play")
+        self.stop_selected = text_button("停止", icon_name="stop")
+        self.start_all = text_button("全部开始", icon_name="play")
+        self.stop_all = text_button("全部停止", icon_name="stop")
         self.delete_sources_btn = text_button("删除已完成源视频…", "dangerButton")
         self.delete_sources_btn.setToolTip("仅针对已成功提取音频的任务删除源视频；执行前会要求再次确认")
         self.remove_all = text_button("移除全部")
@@ -204,7 +234,6 @@ class AudioExtractPanel(QWidget):
             self.remove_all,
         ):
             actions.addWidget(button)
-        actions.addStretch(1)
         layout.addLayout(actions)
 
         self.add_files.clicked.connect(self._choose_files)
@@ -219,6 +248,15 @@ class AudioExtractPanel(QWidget):
         self.stop_all.clicked.connect(lambda: self._stop(list(self.tasks)))
         self.delete_sources_btn.clicked.connect(self._delete_completed_sources)
         self.remove_all.clicked.connect(self._remove_all)
+
+        enable_file_drop(
+            self,
+            self._import,
+            accept_files=True,
+            accept_dirs=True,
+            extensions=VIDEO_EXTENSIONS,
+            extra_targets=[self.table.viewport()],
+        )
         self._refresh_actions()
 
     def _selected_format(self) -> str:
@@ -339,22 +377,17 @@ class AudioExtractPanel(QWidget):
         status_item = QTableWidgetItem(task.status)
         status_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         outcome = QueueOutcomeWidget()
-        remove = QPushButton("×")
-        remove.setObjectName("dangerButton")
-        remove.setFixedSize(30, 30)
-        remove.setToolTip("从队列中移除")
-        remove.setAccessibleName(f"移除 {task.source.name}")
-        remove.clicked.connect(lambda _checked=False, tid=task.identifier: self._remove_task(tid))
-        remove_cell = QWidget()
-        remove_layout = QHBoxLayout(remove_cell)
-        remove_layout.setContentsMargins(2, 2, 2, 2)
-        remove_layout.addWidget(remove, 0, Qt.AlignmentFlag.AlignCenter)
+        remove_cell = remove_row_button(
+            f"移除 {task.source.name}",
+            "从队列中移除",
+            lambda tid=task.identifier: self._remove_task(tid),
+        )
         self.table.setItem(row, 0, index_item)
         self.table.setItem(row, 1, name_item)
         self.table.setItem(row, 2, status_item)
         self.table.setCellWidget(row, 3, outcome)
         self.table.setCellWidget(row, 4, remove_cell)
-        self.table.setRowHeight(row, 108)
+        self.table.setRowHeight(row, row_height_for_font(self.table.fontMetrics()))
         self._update_row(task)
         self.sources_changed.emit()
         self.queue_changed.emit()
@@ -368,6 +401,32 @@ class AudioExtractPanel(QWidget):
     def _selected(self) -> list[AudioExtractTask]:
         rows = sorted({item.row() for item in self.table.selectedItems()})
         return [self.tasks[row] for row in rows if 0 <= row < len(self.tasks)]
+
+    def _show_context_menu(self, pos: QPoint) -> None:
+        item = self.table.itemAt(pos)
+        if item is not None and not item.isSelected():
+            self.table.selectRow(item.row())
+        selected = self._selected()
+        if not selected:
+            return
+        task = selected[0]
+        menu = QMenu(self)
+        open_act = menu.addAction("打开所在目录")
+        open_act.triggered.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(task.source.parent)))
+        )
+        if any(t.identifier not in self.active and t.status in {"待开始", "失败", "已停止"} for t in selected):
+            start_act = menu.addAction("开始所选")
+            start_act.triggered.connect(lambda: self._start(selected))
+        if any(t.identifier in self.active or t.status == "排队中" for t in selected):
+            stop_act = menu.addAction("停止所选")
+            stop_act.triggered.connect(lambda: self._stop(selected))
+        remove_act = menu.addAction("移除所选")
+        remove_act.setEnabled(all(t.identifier not in self.active for t in selected))
+        remove_act.triggered.connect(
+            lambda: [self._remove_task(t.identifier) for t in reversed(selected)]
+        )
+        menu.exec(self.table.viewport().mapToGlobal(pos))
 
     def _update_row(self, task: AudioExtractTask) -> None:
         row = self._row_for(task.identifier)
@@ -393,9 +452,15 @@ class AudioExtractPanel(QWidget):
 
     def _refresh_actions(self) -> None:
         selected = self._selected()
-        can_start = any(t.identifier not in self.active and t.status in {"待开始", "失败", "已停止"} for t in selected)
+        can_start = any(
+            t.identifier not in self.active and t.status in {"待开始", "失败", "已停止"}
+            for t in selected
+        )
         can_stop = any(t.identifier in self.active for t in selected)
-        can_start_all = any(t.identifier not in self.active and t.status in {"待开始", "失败", "已停止"} for t in self.tasks)
+        can_start_all = any(
+            t.identifier not in self.active and t.status in {"待开始", "失败", "已停止"}
+            for t in self.tasks
+        )
         can_stop_all = bool(self.active)
         can_delete_src = not self.active and any(
             t.status == "已完成" and not t.source_deleted and t.source.exists()
@@ -419,7 +484,7 @@ class AudioExtractPanel(QWidget):
         task = self.tasks.pop(row)
         self.task_ids.discard(task.source)
         self.table.removeRow(row)
-        for idx, item in enumerate(self.tasks):
+        for idx, _item in enumerate(self.tasks):
             self.table.item(idx, 0).setText(str(idx + 1))
         self.sources_changed.emit()
         self.queue_changed.emit()
@@ -427,6 +492,13 @@ class AudioExtractPanel(QWidget):
 
     def _remove_all(self) -> None:
         if self.active:
+            return
+        if len(self.tasks) >= 2 and not confirm_destructive(
+            self,
+            "清空提取队列",
+            f"将从音频提取队列移除 {len(self.tasks)} 个条目。\n磁盘上的视频与音频文件不会被删除。",
+            "全部移除",
+        ):
             return
         self.tasks.clear()
         self.task_ids.clear()
@@ -555,23 +627,26 @@ class AudioExtractPanel(QWidget):
 
     def _delete_completed_sources(self) -> None:
         targets = [
-            t for t in self.tasks
-            if t.status == "已完成" and not t.source_deleted and t.output is not None and t.output.is_file() and t.source.exists()
+            t
+            for t in self.tasks
+            if t.status == "已完成"
+            and not t.source_deleted
+            and t.output is not None
+            and t.output.is_file()
+            and t.source.exists()
         ]
         if not targets:
             self.status_message.emit("没有可清理的已完成源视频")
             return
         recycle = self.recycle_enabled()
         mode_text = "移入系统回收站" if recycle else "永久删除"
-        answer = QMessageBox.question(
+        if not confirm_destructive(
             self,
             "确认删除源视频",
             f"将对 {len(targets)} 个已成功提取音频的视频执行【{mode_text}】。\n"
             "仅影响已完成提取且输出音频仍存在的源视频。\n\n是否继续？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
+            mode_text,
+        ):
             return
         deleted, failed, errors = remove_source_videos(
             [t.source for t in targets], recycle=recycle, logger=LOG
@@ -620,7 +695,9 @@ class AudioExtractPanel(QWidget):
             options = ExtractOptions(
                 format_key=str(raw_opt.get("format_key") or "copy"),
                 output_mode=str(raw_opt.get("output_mode") or "alongside"),
-                output_dir=Path(out_dir_raw) if isinstance(out_dir_raw, str) and out_dir_raw else None,
+                output_dir=(
+                    Path(out_dir_raw) if isinstance(out_dir_raw, str) and out_dir_raw else None
+                ),
             )
             media = VideoInfo(**media_fields(record.get("media"), VideoInfo))
             out_raw = record.get("output")
@@ -629,10 +706,18 @@ class AudioExtractPanel(QWidget):
                 source=source,
                 options=options,
                 media=media,
-                audio_codec=record.get("audio_codec") if isinstance(record.get("audio_codec"), str) else None,
+                audio_codec=(
+                    record.get("audio_codec")
+                    if isinstance(record.get("audio_codec"), str)
+                    else None
+                ),
                 status=str(record.get("status") or "待开始"),
                 output=Path(out_raw) if isinstance(out_raw, str) and out_raw else None,
-                mode_used=record.get("mode_used") if isinstance(record.get("mode_used"), str) else None,
+                mode_used=(
+                    record.get("mode_used")
+                    if isinstance(record.get("mode_used"), str)
+                    else None
+                ),
                 message=str(record.get("message") or ""),
                 source_deleted=bool(record.get("source_deleted", False)),
             )

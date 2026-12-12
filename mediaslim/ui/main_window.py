@@ -10,36 +10,46 @@ from dataclasses import asdict
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import QEventLoop, Qt, QTimer, QUrl
+from PySide6.QtCore import QEventLoop, QPoint, QSignalBlocker, Qt, QTimer, QUrl
 from PySide6.QtGui import QCloseEvent, QDesktopServices, QIcon, QPixmap
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QApplication,
-    QBoxLayout,
     QFileDialog,
-    QHBoxLayout,
+    QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressDialog,
     QPushButton,
     QTableWidgetItem,
-    QWidget,
 )
 
 from mediaslim.config.presets import METHOD_PRESETS
 from mediaslim.config.settings import load_settings, save_settings
 from mediaslim.dedupe.config import DedupeSettings
+from mediaslim.dedupe.video_config import VideoDedupeSettings
 from mediaslim.image.core import IMAGE_EXTENSIONS
 from mediaslim.media.compression_advice import build_compression_advice
 from mediaslim.media.info import VideoInfo, media_badges
 from mediaslim.queue.state import load_queue, media_fields, save_queue, saved_result
 from mediaslim.storage import APP_ID, LogExportThread, Runtime, RuntimePaths, StartupThread
+from mediaslim.ui.components import confirm_destructive, remove_row_button
 from mediaslim.ui.main_window_pages import (
     COMPARE_AVAILABLE,
+    PAGE_AUDIO,
     PAGE_COMPARE,
+    PAGE_DEDUPE_SCAN,
+    PAGE_EXTRACT,
+    PAGE_IMAGE,
+    PAGE_OUTPUT,
+    PAGE_VIDEO,
+    PAGE_VIDEO_DEDUPE,
     MainWindowPages,
 )
 from mediaslim.ui.queue_outcome import QueueOutcomeWidget
-from mediaslim.ui.theme import apply_appearance, repolish
+from mediaslim.ui.theme import VALID_PREFERENCES, apply_appearance, repolish
+from mediaslim.ui.video_cell import row_height_for_font
 from mediaslim.video.core import (
     DEFAULT_PRESET,
     VIDEO_EXTENSIONS,
@@ -84,6 +94,7 @@ class MainWindow(MainWindowPages, QMainWindow):
         self.was_maximized = False
         self.skip_matching_codec = False
         self._closing = False
+        self._appearance_mode = "system"
 
         try:
             settings = load_settings(self._runtime.paths.settings)
@@ -100,10 +111,23 @@ class MainWindow(MainWindowPages, QMainWindow):
             LOG.warning("Invalid dedupe settings; using defaults: %s", error)
             self._dedupe_settings = DedupeSettings.default_for_machine()
 
-        self.setWindowTitle("MediaSlim · 媒体瘦身与图像去重")
+        try:
+            self._video_dedupe_settings = VideoDedupeSettings.from_dict(settings.get("video_dedupe"))
+        except (TypeError, ValueError) as error:
+            LOG.warning("Invalid video dedupe settings; using defaults: %s", error)
+            self._video_dedupe_settings = VideoDedupeSettings.default_for_machine()
+        self._video_dedupe_settings.move_to_recycle_bin = self._dedupe_settings.move_to_recycle_bin
+
+        self.setWindowTitle("MediaSlim · 媒体压缩与智能去重")
         self.resize(1180, 740)
         self.setMinimumSize(860, 560)
         self._build_ui()
+
+        stored_appearance = settings.get("appearance", "system")
+        self._set_appearance_mode(
+            stored_appearance if stored_appearance in VALID_PREFERENCES else "system",
+            save=False,
+        )
 
         self._loading_queue = False
         self._queue_save_timer = QTimer(self)
@@ -339,7 +363,7 @@ class MainWindow(MainWindowPages, QMainWindow):
     def _release_comparison_file(self, path: Path) -> None:
         if self.compare_panel.output_path == path:
             self.compare_panel.clear()
-            self.compare_panel.status.setText("对比文件已关闭，请重新选择一组文件。")
+            self.compare_panel.set_status("对比文件已关闭，请重新选择一组文件。")
 
     def _refresh_comparison_pairs(self) -> None:
         pairs: dict[Path, Path] = {}
@@ -382,7 +406,7 @@ class MainWindow(MainWindowPages, QMainWindow):
             and pairs.get(self.compare_panel.output_path) != self.compare_panel.source_path
         ):
             self.compare_panel.clear()
-            self.compare_panel.status.setText("任务已变更，对比已关闭。")
+            self.compare_panel.set_status("任务已变更，对比已关闭。")
         self.output_panel.set_pairs(
             pairs
             if COMPARE_AVAILABLE
@@ -432,23 +456,40 @@ class MainWindow(MainWindowPages, QMainWindow):
         self.compare_panel.load_pair(source, output, video_task.media.fps if video_task else None)
         self.switch_page(PAGE_COMPARE)
 
+    def _open_video_dedupe_comparison(
+        self, source_str: str, output_str: str, fps: float
+    ) -> None:
+        if not COMPARE_AVAILABLE:
+            self.statusBar().showMessage("当前环境缺少 Qt Multimedia，无法使用视频效果对比")
+            return
+        source = Path(source_str)
+        output = Path(output_str)
+        if source == output or not source.is_file() or not output.is_file():
+            self.statusBar().showMessage("所选对比视频不存在，无法打开效果对比")
+            return
+        self.compare_panel.load_pair(source, output, fps if fps > 0 else None)
+        self.switch_page(PAGE_COMPARE)
+        self.statusBar().showMessage(f"已加载对比：{source.name} ↔ {output.name}")
+
     def _toggle_compare_fullscreen(self) -> None:
         if not self.compare_fullscreen:
             self.was_maximized = self.isMaximized()
             self.compare_fullscreen = True
+            self.menuBar().hide()
             self.nav_host.hide()
             self.statusBar().hide()
             self.showFullScreen()
-            self.compare_panel.fullscreen_button.setText("退出全屏")
+            self.compare_panel.set_fullscreen_state(True)
         else:
             self.compare_fullscreen = False
             if self.was_maximized:
                 self.showMaximized()
             else:
                 self.showNormal()
+            self.menuBar().show()
             self.nav_host.show()
             self.statusBar().show()
-            self.compare_panel.fullscreen_button.setText("⛶ 全屏")
+            self.compare_panel.set_fullscreen_state(False)
 
     def _leave_compare_fullscreen(self) -> None:
         if self.compare_fullscreen:
@@ -474,8 +515,8 @@ class MainWindow(MainWindowPages, QMainWindow):
         self.speed_preset.setCurrentText(method.speed)
 
     def _update_quality_buttons(self, *_args: object) -> None:
-        self.quality_up.setEnabled(self.crf.value() < self.crf.maximum())
-        self.quality_down.setEnabled(self.crf.value() > self.crf.minimum())
+        if hasattr(self, "quality_stepper"):
+            self.quality_stepper.sync_state()
 
     def _restore_quality(self, value: object) -> None:
         try:
@@ -506,6 +547,19 @@ class MainWindow(MainWindowPages, QMainWindow):
 
     def _select_bitrate(self, identifier: int) -> None:
         self.max_bitrate.setVisible(identifier == -2)
+        self._validate_video_bitrate()
+
+    def _validate_video_bitrate(self, *_args: object) -> None:
+        custom_active = self.bitrate_choices.checkedId() == -2
+        raw = self.max_bitrate.text().strip()
+        invalid = custom_active and bool(raw) and parse_bitrate(raw) is None
+        self.max_bitrate.setProperty("invalid", invalid)
+        repolish(self.max_bitrate)
+        if invalid:
+            self.bitrate_error.setText("格式无效，示例：4M 或 6000k")
+            self.bitrate_error.show()
+        else:
+            self.bitrate_error.hide()
 
     def _set_bitrate(self, value: str) -> None:
         normalized = value.strip().upper()
@@ -611,7 +665,10 @@ class MainWindow(MainWindowPages, QMainWindow):
         resolve_encoder_preset(codec, preset, encoder)
         bitrate = self._selected_bitrate()
         if bitrate is not None and parse_bitrate(bitrate) is None:
-            self.max_bitrate.setStyleSheet("border: 2px solid #a12838;")
+            self.max_bitrate.setProperty("invalid", True)
+            repolish(self.max_bitrate)
+            self.bitrate_error.setText("格式无效，示例：4M 或 6000k")
+            self.bitrate_error.show()
             raise ValueError("峰值码率格式无效，请输入正数及可选单位，例如 4M 或 6000k")
         return ConversionSettings(
             codec,
@@ -657,7 +714,7 @@ class MainWindow(MainWindowPages, QMainWindow):
         self.tasks.append(task)
         row = self.table.rowCount()
         self.table.insertRow(row)
-        self.table.setRowHeight(row, 104)
+        self.table.setRowHeight(row, row_height_for_font(self.table.fontMetrics()))
         number = QTableWidgetItem(str(row + 1))
         number.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         self.table.setItem(row, 0, number)
@@ -672,19 +729,52 @@ class MainWindow(MainWindowPages, QMainWindow):
         self.table.setItem(row, 1, title)
         self.table.setItem(row, 2, QTableWidgetItem())
         self.table.setCellWidget(row, 3, QueueOutcomeWidget())
-        remove_button = QPushButton("×")
-        remove_button.setAccessibleName(f"移除 {path.name}")
-        remove_button.setToolTip("移除此视频条目")
-        remove_button.setFixedSize(30, 30)
-        remove_button.setObjectName("dangerButton")
-        remove_button.clicked.connect(lambda _checked=False, item=task: self._remove_task(item))
-        remove_cell = QWidget()
-        remove_layout = QHBoxLayout(remove_cell)
-        remove_layout.setContentsMargins(2, 2, 2, 2)
-        remove_layout.addWidget(remove_button, 0, Qt.AlignmentFlag.AlignCenter)
-        self.table.setCellWidget(row, 4, remove_cell)
+        self.table.setCellWidget(
+            row,
+            4,
+            remove_row_button(
+                f"移除 {path.name}",
+                "移除此视频条目",
+                lambda item=task: self._remove_task(item),
+            ),
+        )
         self._update_row(task)
         self._refresh_actions()
+
+    def _handle_video_drop(self, paths: list[Path]) -> None:
+        files = [p for p in paths if p.is_file()]
+        dirs = [p for p in paths if p.is_dir()]
+        if files:
+            self._import(files[0], files=files)
+        elif dirs:
+            self._import(dirs[0])
+
+    def _show_video_context_menu(self, pos: QPoint) -> None:
+        item = self.table.itemAt(pos)
+        if item is not None and not item.isSelected():
+            self.table.selectRow(item.row())
+        selected = self._selected()
+        if not selected:
+            return
+        task = selected[0]
+        menu = QMenu(self)
+        open_act = menu.addAction("打开所在目录")
+        open_act.triggered.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(task.source.parent)))
+        )
+        resumable = {"待开始", "已暂停", "暂停中", "失败", "已停止"}
+        if any(t.status in resumable for t in selected):
+            start_act = menu.addAction("开始所选")
+            start_act.triggered.connect(self._start_selected)
+        if any(t.status not in FINISHED | {"归档中"} for t in selected):
+            stop_act = menu.addAction("停止所选")
+            stop_act.triggered.connect(self._stop_selected)
+        remove_act = menu.addAction("移除所选")
+        remove_act.setEnabled(all(t.identifier not in self.active for t in selected))
+        remove_act.triggered.connect(
+            lambda: [self._remove_task(t) for t in reversed(selected)]
+        )
+        menu.exec(self.table.viewport().mapToGlobal(pos))
 
     def _selected(self) -> list[Task]:
         return [self.tasks[index.row()] for index in self.table.selectionModel().selectedRows()]
@@ -709,7 +799,7 @@ class MainWindow(MainWindowPages, QMainWindow):
         self._sync_output_sources()
         if task.source in (self.compare_panel.source_path, self.compare_panel.output_path):
             self.compare_panel.clear()
-            self.compare_panel.status.setText("队列视频已移除，对比播放已关闭。")
+            self.compare_panel.set_status("队列视频已移除，对比播放已关闭。")
         self._refresh_comparison_pairs()
         self._refresh_advice()
         self._refresh_actions()
@@ -719,6 +809,13 @@ class MainWindow(MainWindowPages, QMainWindow):
     def _remove_all_tasks(self) -> None:
         active_ids = set(self.active)
         removable = [task for task in self.tasks if task.identifier not in active_ids]
+        if len(removable) >= 2 and not confirm_destructive(
+            self,
+            "清空视频队列",
+            f"将从视频队列移除 {len(removable)} 个未运行的条目。\n磁盘上的源视频与输出文件不会被删除。",
+            "全部移除",
+        ):
+            return
         for task in reversed(removable):
             self._remove_task(task)
         if active_ids:
@@ -731,6 +828,8 @@ class MainWindow(MainWindowPages, QMainWindow):
     def _refresh_advice(self, *_args: object) -> None:
         selected = self._selected()
         if len(selected) != 1:
+            summary = "选择一条队列视频查看推荐参数与预期" if not selected else f"已选 {len(selected)} 条视频（单选时显示具体建议）"
+            self.advice_toggle.setText(f"选中视频建议 · {summary}")
             self.advice_source.setText(
                 "选择一条队列视频" if not selected else f"已选 {len(selected)} 条视频"
             )
@@ -748,6 +847,8 @@ class MainWindow(MainWindowPages, QMainWindow):
             self._selected_bitrate(),
             self.speed_preset.currentText(),
         )
+        short_rec = advice.recommendation.splitlines()[0]
+        self.advice_toggle.setText(f"选中视频建议 · {task.source.name}：{short_rec}")
         self.advice_source.setText(f"{task.source.name}\n{advice.source}")
         self.advice_source.setToolTip(str(task.source))
         self.advice_recommendation.setText(advice.recommendation)
@@ -765,9 +866,17 @@ class MainWindow(MainWindowPages, QMainWindow):
         assert isinstance(outcome, QueueOutcomeWidget)
         if task.result:
             output = task.result.get("archived_to") or task.result.get("output")
-            outcome.show_result(output, task.result.get("message", ""))
+            outcome.show_result(
+                output,
+                task.result.get("message", ""),
+                error=(task.status == "失败"),
+            )
         else:
             outcome.show_progress(task)
+        remove_cell = self.table.cellWidget(row, 4)
+        remove_btn = remove_cell.findChild(QPushButton) if remove_cell is not None else None
+        if isinstance(remove_btn, QPushButton):
+            remove_btn.setEnabled(task.identifier not in self.active)
         self._refresh_actions()
         self._queue_changed()
 
@@ -795,6 +904,7 @@ class MainWindow(MainWindowPages, QMainWindow):
             )
         )
         self.skip_matching.setEnabled(True)
+        self.remove_all.setEnabled(any(task.identifier not in self.active for task in self.tasks))
 
     def _set_skip_matching_codec(self, enabled: bool) -> None:
         self.skip_matching_codec = enabled
@@ -983,7 +1093,7 @@ class MainWindow(MainWindowPages, QMainWindow):
     def _launch(self, worker: TaskThread) -> None:
         if worker.task.source in (self.compare_panel.source_path, self.compare_panel.output_path):
             self.compare_panel.clear()
-            self.compare_panel.status.setText("此视频已开始新任务，对比播放已关闭。")
+            self.compare_panel.set_status("此视频已开始新任务，对比播放已关闭。")
         self.active[worker.task.identifier] = worker
         self._sync_output_busy()
         worker.progress_changed.connect(self._progress)
@@ -1116,9 +1226,12 @@ class MainWindow(MainWindowPages, QMainWindow):
         try:
             cached = self._runtime.db.image_cache_count()
             groups = self._runtime.db.group_count()
+            v_cached = self._runtime.db.video_cache_count()
+            v_groups = self._runtime.db.video_group_count()
             self._db_summary_label.setText(
-                f"去重数据库 data.db：已缓存图像指纹 {cached:,} 条 · 待审核重复组 {groups} 组 · "
-                "配置 settings.json · 队列 queue.json · 日志 logs/"
+                f"数据库 data.db：图像指纹 {cached:,} 条（待审核 {groups} 组）· "
+                f"视频指纹 {v_cached:,} 条（待审核 {v_groups} 组）\n"
+                "相关文件：配置 settings.json · 队列 queue.json · 日志目录 logs/"
             )
         except Exception as error:
             self._db_summary_label.setText(f"无法读取数据库统计：{error}")
@@ -1135,7 +1248,9 @@ class MainWindow(MainWindowPages, QMainWindow):
 
     def _recycle_toggled(self, checked: bool) -> None:
         self._dedupe_settings.move_to_recycle_bin = checked
+        self._video_dedupe_settings.move_to_recycle_bin = checked
         self.dedupe.set_move_to_recycle_bin(checked)
+        self.video_dedupe_panel.set_move_to_recycle_bin(checked)
         self._update_recycle_hint()
         self._save_settings()
 
@@ -1149,10 +1264,161 @@ class MainWindow(MainWindowPages, QMainWindow):
         self._dedupe_settings = self.dedupe.settings
         self._save_settings()
 
+    def _open_video_dedupe_settings(self) -> None:
+        if self.video_dedupe_panel.open_settings_dialog():
+            self._video_dedupe_settings = self.video_dedupe_panel.settings
+            self._save_settings()
+            self._settings_notice("视频去重高级参数已保存。")
+
+    def _video_dedupe_settings_changed(self) -> None:
+        self._video_dedupe_settings = self.video_dedupe_panel.settings
+        self._save_settings()
+
+    def _set_appearance_mode(self, mode: str, *, save: bool = True) -> None:
+        normalized = mode if mode in VALID_PREFERENCES else "system"
+        self._appearance_mode = normalized
+        if hasattr(self, "appearance_segment"):
+            with QSignalBlocker(self.appearance_segment):
+                self.appearance_segment.set_value(normalized)
+        if hasattr(self, "_appearance_actions") and normalized in self._appearance_actions:
+            with QSignalBlocker(self._appearance_actions[normalized]):
+                self._appearance_actions[normalized].setChecked(True)
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            apply_appearance(app, scheme=normalized)
+        if save:
+            self._save_settings()
+
+    def _menu_add_files(self) -> None:
+        idx = self.pages.currentIndex()
+        if idx == PAGE_AUDIO:
+            self.audio_panel._choose_files()
+        elif idx == PAGE_EXTRACT:
+            self.extract_panel._choose_files()
+        elif idx == PAGE_IMAGE:
+            self.image_panel._choose_files()
+        elif idx == PAGE_DEDUPE_SCAN:
+            self.dedupe.add_folder()
+        elif idx == PAGE_VIDEO_DEDUPE:
+            self.video_dedupe_panel.add_folder()
+        else:
+            self.switch_page(PAGE_VIDEO)
+            self._choose_files()
+
+    def _menu_add_folder(self) -> None:
+        idx = self.pages.currentIndex()
+        if idx == PAGE_AUDIO:
+            self.audio_panel._choose_folder()
+        elif idx == PAGE_EXTRACT:
+            self.extract_panel._choose_folder()
+        elif idx == PAGE_IMAGE:
+            self.image_panel._choose_folder()
+        elif idx == PAGE_DEDUPE_SCAN:
+            self.dedupe.add_folder()
+        elif idx == PAGE_VIDEO_DEDUPE:
+            self.video_dedupe_panel.add_folder()
+        else:
+            self.switch_page(PAGE_VIDEO)
+            self._choose_folder()
+
+    def _menu_open_output_dir(self) -> None:
+        try:
+            self._open_location(self._output_dir())
+        except ValueError as error:
+            self.statusBar().showMessage(str(error))
+
+    def _menu_toggle_fullscreen(self) -> None:
+        if self.pages.currentIndex() != PAGE_COMPARE:
+            self.switch_page(PAGE_COMPARE)
+        self._toggle_compare_fullscreen()
+
+    def _menu_start_selected(self) -> None:
+        idx = self.pages.currentIndex()
+        if idx == PAGE_VIDEO:
+            self._start_selected()
+        elif idx == PAGE_AUDIO:
+            self.audio_panel._start(self.audio_panel._selected())
+        elif idx == PAGE_EXTRACT:
+            self.extract_panel._start(self.extract_panel._selected())
+        elif idx == PAGE_IMAGE:
+            self.image_panel._start(self.image_panel._selected())
+
+    def _menu_start_all(self) -> None:
+        idx = self.pages.currentIndex()
+        if idx == PAGE_VIDEO:
+            self._start_everything()
+        elif idx == PAGE_AUDIO:
+            self.audio_panel._start(self.audio_panel.tasks)
+        elif idx == PAGE_EXTRACT:
+            self.extract_panel._start(list(self.extract_panel.tasks))
+        elif idx == PAGE_IMAGE:
+            self.image_panel._start(list(self.image_panel.tasks))
+
+    def _menu_pause_selected(self) -> None:
+        idx = self.pages.currentIndex()
+        if idx == PAGE_VIDEO:
+            self._pause_selected()
+        elif idx == PAGE_AUDIO:
+            self.audio_panel._pause(self.audio_panel._selected())
+
+    def _menu_stop_selected(self) -> None:
+        idx = self.pages.currentIndex()
+        if idx == PAGE_VIDEO:
+            self._stop_selected()
+        elif idx == PAGE_AUDIO:
+            self.audio_panel._stop(self.audio_panel._selected())
+        elif idx == PAGE_EXTRACT:
+            self.extract_panel._stop(self.extract_panel._selected())
+        elif idx == PAGE_IMAGE:
+            self.image_panel._stop(self.image_panel._selected())
+
+    def _menu_remove_selected(self) -> None:
+        focus = QApplication.focusWidget()
+        if isinstance(focus, (QLineEdit, QAbstractSpinBox)):
+            return
+        idx = self.pages.currentIndex()
+        if idx == PAGE_VIDEO:
+            for task in reversed(self._selected()):
+                self._remove_task(task)
+        elif idx == PAGE_AUDIO:
+            for task in reversed(self.audio_panel._selected()):
+                self.audio_panel._remove_task(task)
+        elif idx == PAGE_EXTRACT:
+            for task in reversed(self.extract_panel._selected()):
+                self.extract_panel._remove_task(task.identifier)
+        elif idx == PAGE_IMAGE:
+            for task in reversed(self.image_panel._selected()):
+                self.image_panel._remove(task)
+        elif idx == PAGE_DEDUPE_SCAN:
+            self.dedupe.remove_folder()
+        elif idx == PAGE_VIDEO_DEDUPE:
+            self.video_dedupe_panel.remove_folder()
+        elif idx == PAGE_OUTPUT:
+            row = self.output_panel.table.currentRow()
+            if row >= 0:
+                title = self.output_panel.table.item(row, 0)
+                if title is not None:
+                    try:
+                        self.output_panel._delete(self.output_panel.directory() / title.text())
+                    except ValueError:
+                        pass
+
+    def _menu_clear_queue(self) -> None:
+        idx = self.pages.currentIndex()
+        if idx == PAGE_VIDEO:
+            self._remove_all_tasks()
+        elif idx == PAGE_AUDIO:
+            self.audio_panel._remove_all()
+        elif idx == PAGE_EXTRACT:
+            self.extract_panel._remove_all()
+        elif idx == PAGE_IMAGE:
+            self.image_panel._remove_all()
+
     def _save_settings(self) -> bool:
         try:
             save_settings(
                 {
+                    "appearance": self._appearance_mode,
                     "output_dir": self.output_path.text().strip(),
                     "codec": self._codec_name(),
                     "container": self._selected_container(),
@@ -1170,6 +1436,7 @@ class MainWindow(MainWindowPages, QMainWindow):
                     **self.extract_panel.settings(),
                     **self.image_panel.settings(),
                     "dedupe": self._dedupe_settings.to_dict(),
+                    "video_dedupe": self._video_dedupe_settings.to_dict(),
                 },
                 path=self._runtime.paths.settings,
             )
@@ -1181,14 +1448,7 @@ class MainWindow(MainWindowPages, QMainWindow):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        if hasattr(self, "tuning_advice_layout"):
-            direction = (
-                QBoxLayout.Direction.LeftToRight
-                if self.width() >= 1120
-                else QBoxLayout.Direction.TopToBottom
-            )
-            if self.tuning_advice_layout.direction() != direction:
-                self.tuning_advice_layout.setDirection(direction)
+        self._sync_sidebar_for_width()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._closing = True
@@ -1241,6 +1501,11 @@ class MainWindow(MainWindowPages, QMainWindow):
             self._closing = False
             event.ignore()
             self.statusBar().showMessage("正在等待图像去重任务结束，请稍后重试退出")
+            return
+        if not self.video_dedupe_panel.shutdown():
+            self._closing = False
+            event.ignore()
+            self.statusBar().showMessage("正在等待视频去重任务结束，请稍后重试退出")
             return
         if self._export_thread is not None:
             event.ignore()

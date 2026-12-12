@@ -7,12 +7,26 @@ import logging
 import os
 import threading
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 from .filesystem import FileInfo, open_checked
 
 _SAMPLE_BYTES = 16 * 1024
 _READ_BYTES = 1024 * 1024
+
+
+def _run_with_reconnect(
+    path: str,
+    action: Callable[[], object],
+    on_error: Callable[[OSError, str], bool] | None,
+):
+    while True:
+        try:
+            return action()
+        except OSError as exc:
+            if on_error is not None and on_error(exc, path):
+                continue
+            raise
 
 
 def _sample_hash(item: FileInfo) -> str:
@@ -31,25 +45,34 @@ def _sample_hash(item: FileInfo) -> str:
     return digest.hexdigest()
 
 
-def _full_hash(item: FileInfo, stop: threading.Event) -> str | None:
+def _full_hash(
+    item: FileInfo,
+    stop: threading.Event,
+    chunk_bytes: int = _READ_BYTES,
+) -> str | None:
     digest = hashlib.blake2b()
     with open_checked(item) as stream:
-        while chunk := stream.read(_READ_BYTES):
+        while chunk := stream.read(chunk_bytes):
             if stop.is_set():
                 return None
             digest.update(chunk)
     return digest.hexdigest()
 
 
-def _same_bytes(a: FileInfo, b: FileInfo, stop: threading.Event) -> bool:
+def _same_bytes(
+    a: FileInfo,
+    b: FileInfo,
+    stop: threading.Event,
+    chunk_bytes: int = _READ_BYTES,
+) -> bool:
     with open_checked(a) as left, open_checked(b) as right:
         left_stat = os.fstat(left.fileno())
         right_stat = os.fstat(right.fileno())
         if left_stat.st_ino and os.path.samestat(left_stat, right_stat):
             return True
         while not stop.is_set():
-            chunk = left.read(_READ_BYTES)
-            if chunk != right.read(_READ_BYTES):
+            chunk = left.read(chunk_bytes)
+            if chunk != right.read(chunk_bytes):
                 return False
             if not chunk:
                 return True
@@ -61,8 +84,13 @@ def find_exact_copies(
     cached_hashes: Mapping[str, str],
     stop: threading.Event,
     logger: logging.Logger,
+    *,
+    verify_bytes: bool = True,
+    read_chunk_bytes: int = _READ_BYTES,
+    on_error: Callable[[OSError, str], bool] | None = None,
 ) -> tuple[list[list[FileInfo]], dict[str, str]]:
     """Split one size bucket into byte-confirmed classes and return computed hashes."""
+    chunk_bytes = max(64 * 1024, int(read_chunk_bytes))
     sampled: dict[str, list[FileInfo]] = defaultdict(list)
     hashes: dict[str, str] = {}
     if all(item.path in cached_hashes for item in files):
@@ -72,7 +100,10 @@ def find_exact_copies(
             if stop.is_set():
                 return [], hashes
             try:
-                sampled[_sample_hash(item)].append(item)
+                digest_sample = _run_with_reconnect(
+                    item.path, lambda i=item: _sample_hash(i), on_error
+                )
+                sampled[digest_sample].append(item)
             except OSError as exc:
                 logger.warning("File sampling failed: %s | %s", item.path, exc)
         subsets = [
@@ -90,7 +121,11 @@ def find_exact_copies(
                     digest = (
                         sample
                         if item.file_size <= 3 * _SAMPLE_BYTES
-                        else _full_hash(item, stop)
+                        else _run_with_reconnect(
+                            item.path,
+                            lambda i=item: _full_hash(i, stop, chunk_bytes),
+                            on_error,
+                        )
                     )
                 if digest is not None:
                     hashes[item.path] = digest
@@ -102,13 +137,21 @@ def find_exact_copies(
     for bucket in by_digest.values():
         if len(bucket) < 2:
             continue
+        if not verify_bytes:
+            matches.append(list(bucket))
+            continue
         classes: list[list[FileInfo]] = []
         for item in bucket:
             if stop.is_set():
                 return [], hashes
             for group in classes:
                 try:
-                    if _same_bytes(group[0], item, stop):
+                    same = _run_with_reconnect(
+                        item.path,
+                        lambda g=group[0], i=item: _same_bytes(g, i, stop, chunk_bytes),
+                        on_error,
+                    )
+                    if same:
                         group.append(item)
                         break
                 except OSError as exc:

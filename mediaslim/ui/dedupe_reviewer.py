@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
-    QMessageBox,
     QProgressBar,
     QScrollArea,
     QSlider,
@@ -25,6 +24,7 @@ from PySide6.QtWidgets import (
 from mediaslim.db.database import Database
 from mediaslim.dedupe.config import DedupeSettings
 from mediaslim.dedupe.workers import ReviewDeleteThread
+from mediaslim.ui.components import FlowLayout, confirm_destructive
 from mediaslim.ui.theme import repolish, text_button, text_label
 
 MAX_PREVIEW_SIDE = 720
@@ -149,19 +149,22 @@ class ReviewerDialog(QDialog):
         outer.setContentsMargins(16, 16, 16, 16)
         outer.setSpacing(12)
 
+        mode = "移入回收站" if self.settings.move_to_recycle_bin else "永久删除"
         toolbar = QFrame()
         toolbar.setObjectName("toolbarCard")
         toolbar_layout = QHBoxLayout(toolbar)
         toolbar_layout.setContentsMargins(16, 12, 16, 12)
-        toolbar_layout.setSpacing(8)
+        toolbar_layout.setSpacing(12)
 
         title_layout = QVBoxLayout()
         title_layout.setSpacing(2)
-        title_layout.addWidget(text_label("人工审核", "pageTitle"))
+        title_layout.addWidget(text_label("重复图像人工审核", "pageTitle"))
         self.group_label = text_label("", "muted", wrap=True)
         title_layout.addWidget(self.group_label)
-        toolbar_layout.addLayout(title_layout)
-        toolbar_layout.addStretch(1)
+        title_layout.addWidget(
+            text_label(f"勾选要保留的图像；确认后其余图像将{mode}。", "muted", wrap=True)
+        )
+        toolbar_layout.addLayout(title_layout, 1)
 
         zoom_label = text_label("预览尺寸", "muted")
         toolbar_layout.addWidget(zoom_label)
@@ -178,15 +181,6 @@ class ReviewerDialog(QDialog):
         self._zoom_value = text_label(f"{self.slider.value()} px", "muted")
         toolbar_layout.addWidget(self._zoom_value)
         outer.addWidget(toolbar)
-
-        mode = "移入回收站" if self.settings.move_to_recycle_bin else "永久删除"
-        outer.addWidget(
-            text_label(
-                f"勾选要保留的图像。确认本组后，其余图像将{mode}。",
-                "muted",
-                wrap=True,
-            )
-        )
 
         self._image_scroll = QScrollArea()
         self._image_scroll.setWidgetResizable(True)
@@ -218,18 +212,17 @@ class ReviewerDialog(QDialog):
         self._working.setAccessibleName("正在处理本组")
         self._working.hide()
         actions.addWidget(self._working)
-        buttons = QHBoxLayout()
-        buttons.setSpacing(8)
+
+        buttons = FlowLayout(h_spacing=8, v_spacing=6)
         actions.addLayout(buttons)
 
-        self.prev_btn = text_button("上一组")
-        self.next_btn = text_button("下一组")
+        self.prev_btn = text_button("上一组", icon_name="step_prev")
+        self.next_btn = text_button("下一组", icon_name="step_next")
         self.best_btn = text_button("只保留最大文件")
         buttons.addWidget(self.prev_btn)
         buttons.addWidget(self.next_btn)
         buttons.addWidget(self.best_btn)
 
-        buttons.addStretch(1)
         self.selection_label = text_label("", "muted")
         buttons.addWidget(self.selection_label)
 
@@ -268,6 +261,20 @@ class ReviewerDialog(QDialog):
         self.selection_label.setText(
             f"保留 {selected} / {total} 张" if total else "没有可审核图像"
         )
+        will_delete = max(0, total - selected)
+        if total == 0:
+            self.confirm_btn.setText("确认本组")
+            self.confirm_btn.setObjectName("primaryButton")
+        elif selected == 0:
+            self.confirm_btn.setText("请至少保留 1 项")
+            self.confirm_btn.setObjectName("dangerButton")
+        elif will_delete > 0:
+            self.confirm_btn.setText(f"保留所选并清理 {will_delete} 项")
+            self.confirm_btn.setObjectName("dangerButton")
+        else:
+            self.confirm_btn.setText("全部保留并完成本组")
+            self.confirm_btn.setObjectName("primaryButton")
+        repolish(self.confirm_btn)
 
     def load_group(self) -> None:
         self._feedback.hide()
@@ -296,7 +303,7 @@ class ReviewerDialog(QDialog):
             f"第 {self.index + 1} / {len(self.group_ids)} 组"
             f" · {len(rows)} 张图像"
             f" · 编号 {gid}"
-            + ("    ·    旧版审核记录，删除前需重新扫描" if legacy else "")
+            + (" · 旧版审核记录，删除前需重新扫描" if legacy else "")
         )
 
         for row in rows:
@@ -353,14 +360,13 @@ class ReviewerDialog(QDialog):
 
         if will_delete:
             mode = "移入回收站" if self.settings.move_to_recycle_bin else "永久删除"
-            answer = QMessageBox.question(
+            confirm_label = f"{mode} {will_delete} 项"
+            if not confirm_destructive(
                 self,
-                "确认删除",
+                "确认清理图像",
                 f"本组将保留 {len(selected)} 张，{mode} {will_delete} 张。\n是否继续？",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if answer != QMessageBox.StandardButton.Yes:
+                confirm_label,
+            ):
                 return
 
         worker = ReviewDeleteThread(

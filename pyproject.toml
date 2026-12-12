@@ -26,7 +26,7 @@ dev = [
 mediaslim = "mediaslim.ui.main_window:main"
 
 [tool.setuptools.packages.find]
-include = ["mediaslim*", "transcode*"]
+include = ["mediaslim*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

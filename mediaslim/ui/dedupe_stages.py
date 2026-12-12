@@ -61,7 +61,7 @@ class ScanStepCard(QFrame):
         self.setProperty("state", self.state)
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(8, 6, 8, 6)
+        layout.setContentsMargins(8, 4, 8, 4)
         layout.setSpacing(8)
 
         self.badge = QLabel(str(index + 1))

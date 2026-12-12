@@ -8,17 +8,18 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from PySide6.QtCore import QEventLoop, QObject, QSignalBlocker, QSize, Qt, QThread, Signal, Slot
+from PySide6.QtCore import QEventLoop, QObject, QPoint, QSignalBlocker, Qt, QThread, QUrl, Signal, Slot
+from PySide6.QtGui import QDesktopServices, QResizeEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QBoxLayout,
     QCheckBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
-    QLabel,
     QListWidget,
     QListWidgetItem,
-    QMessageBox,
+    QMenu,
     QProgressBar,
     QStackedWidget,
     QVBoxLayout,
@@ -30,20 +31,36 @@ from mediaslim.dedupe.config import DedupeSettings
 from mediaslim.dedupe.deletion import DeleteStats
 from mediaslim.dedupe.scanner import Scanner, ScanProgress, ScanResult
 from mediaslim.dedupe.workers import DeleteWorker, ScanWorker
+from mediaslim.ui.components import (
+    EmptyState,
+    FlowLayout,
+    PageHeader,
+    SurfaceCard,
+    confirm_destructive,
+    enable_file_drop,
+)
 from mediaslim.ui.dedupe_reviewer import ReviewerDialog, format_bytes
 from mediaslim.ui.dedupe_settings_dialog import DedupeSettingsDialog
 from mediaslim.ui.dedupe_stages import STAGE_SPECS, ScanStepCard, format_finish_time
-from mediaslim.ui.theme import glyph, page_scroll, repolish, text_button, text_label
+from mediaslim.ui.theme import page_scroll, repolish, text_button, text_label
 
 
-def _panel(title: str, role: str = "panel") -> tuple[QFrame, QVBoxLayout]:
-    panel = QFrame()
-    panel.setObjectName(role)
-    layout = QVBoxLayout(panel)
-    layout.setContentsMargins(16, 14, 16, 14)
-    layout.setSpacing(8)
-    layout.addWidget(text_label(title, "sectionTitle"))
-    return panel, layout
+class _ResponsivePage(QWidget):
+    """Switch a two-column QBoxLayout between side-by-side and stacked below 960 px."""
+
+    def __init__(self, two_col: QBoxLayout) -> None:
+        super().__init__()
+        self._two_col = two_col
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        direction = (
+            QBoxLayout.Direction.TopToBottom
+            if self.width() < 960
+            else QBoxLayout.Direction.LeftToRight
+        )
+        if self._two_col.direction() != direction:
+            self._two_col.setDirection(direction)
 
 
 class DedupeWorkspace(QObject):
@@ -100,35 +117,33 @@ class DedupeWorkspace(QObject):
         return wrapper
 
     def _build_scan_page(self) -> QWidget:
-        page = QWidget()
+        content = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        content.setSpacing(14)
+        self.content_layout = content
+
+        page = _ResponsivePage(content)
         page.setObjectName("page")
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(20, 16, 20, 16)
-        layout.setSpacing(14)
+        layout.setContentsMargins(16, 10, 16, 10)
+        layout.setSpacing(10)
 
-        header = QHBoxLayout()
-        labels = QVBoxLayout()
-        labels.setSpacing(2)
-        labels.addWidget(text_label("重复图像扫描", "pageTitle"))
-        labels.addWidget(
-            text_label("选择要检查的文件夹，查找完全副本和视觉重复。", "muted", wrap=True)
-        )
-        header.addLayout(labels, 1)
-        self.scan_btn = text_button("开始扫描", "primaryButton")
+        self.scan_btn = text_button("开始扫描", "primaryButton", "scan")
         self.scan_btn.clicked.connect(self.start_scan)
-        header.addWidget(self.scan_btn, 0, Qt.AlignmentFlag.AlignTop)
-        layout.addLayout(header)
-
-        content = QHBoxLayout()
-        content.setSpacing(14)
+        layout.addWidget(
+            PageHeader(
+                "重复图像扫描",
+                "选择要检查的文件夹（或直接拖放文件夹），查找完全副本和视觉重复。",
+                actions=[self.scan_btn],
+            )
+        )
         layout.addLayout(content, 1)
 
-        sources, source_layout = _panel("扫描目录")
+        sources_card = SurfaceCard("扫描目录")
+        source_layout = sources_card.body_layout
         self.folder_count = text_label("0 个目录", "muted")
         source_layout.addWidget(self.folder_count)
 
-        controls = QHBoxLayout()
-        controls.setSpacing(8)
+        controls = FlowLayout(h_spacing=8, v_spacing=6)
         add_btn = text_button("添加文件夹", icon_name="add")
         self._remove_btn = text_button("移除")
         self._clear_btn = text_button("清空")
@@ -136,7 +151,6 @@ class DedupeWorkspace(QObject):
         self._clear_btn.setToolTip("清空扫描目录列表")
         for action in (add_btn, self._remove_btn, self._clear_btn):
             controls.addWidget(action)
-        controls.addStretch(1)
         source_layout.addLayout(controls)
 
         self._folders = QStackedWidget()
@@ -146,23 +160,20 @@ class DedupeWorkspace(QObject):
         self.folder_list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.folder_list.setUniformItemSizes(True)
         self.folder_list.itemSelectionChanged.connect(self._update_action_states)
+        self.folder_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.folder_list.customContextMenuRequested.connect(self._show_folder_menu)
         self._folders.addWidget(self.folder_list)
 
-        empty = QFrame()
-        empty.setObjectName("emptyFolders")
-        empty_layout = QVBoxLayout(empty)
-        empty_layout.setContentsMargins(16, 16, 16, 16)
-        empty_layout.setSpacing(8)
-        empty_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        folder_icon = QLabel()
-        folder_icon.setPixmap(glyph("folder").pixmap(QSize(32, 32)))
-        empty_layout.addWidget(folder_icon, 0, Qt.AlignmentFlag.AlignHCenter)
-        empty_layout.addWidget(text_label("尚未添加目录", "sectionTitle"), 0, Qt.AlignmentFlag.AlignHCenter)
-        hint = text_label("添加一个或多个文件夹开始扫描。", "muted", wrap=True)
-        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        empty_layout.addWidget(hint)
+        empty_add = text_button("添加文件夹", "primaryButton", "folder")
+        empty_add.clicked.connect(self.add_folder)
+        empty = EmptyState(
+            "folder",
+            "尚未添加目录",
+            "添加一个或多个文件夹开始扫描，也可以将文件夹直接拖放到此处。",
+            [empty_add],
+        )
         self._folders.addWidget(empty)
-        self._folders.setMinimumHeight(140)
+        self._folders.setMinimumHeight(max(176, empty.minimumSizeHint().height() + 4))
         source_layout.addWidget(self._folders, 1)
 
         self.subfolders = QCheckBox("扫描子文件夹")
@@ -173,33 +184,40 @@ class DedupeWorkspace(QObject):
         self._clear_btn.clicked.connect(self.clear_folders)
         self.subfolders.toggled.connect(self._subfolders_changed)
 
-        stages, stages_layout = _panel("扫描阶段")
+        stages_card = SurfaceCard("扫描阶段")
+        stages_layout = stages_card.body_layout
         for index, spec in enumerate(STAGE_SPECS):
             step = ScanStepCard(index, spec)
             self.stage_cards[spec.key] = step
             stages_layout.addWidget(step)
         stages_layout.addStretch(1)
-        content.addWidget(sources, 1)
-        content.addWidget(stages, 2)
+
+        content.addWidget(sources_card, 1)
+        content.addWidget(stages_card, 2)
         self._scan_controls = (add_btn, self.folder_list, self.subfolders)
+
+        enable_file_drop(
+            page,
+            self._add_folders,
+            accept_files=False,
+            accept_dirs=True,
+            extra_targets=[self.folder_list.viewport(), empty],
+        )
         return page
 
     def _build_review_page(self) -> QWidget:
         page = QWidget()
         page.setObjectName("page")
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(20, 16, 20, 16)
-        layout.setSpacing(14)
+        layout.setContentsMargins(16, 10, 16, 10)
+        layout.setSpacing(10)
 
-        labels = QVBoxLayout()
-        labels.setSpacing(2)
-        labels.addWidget(text_label("去重审核", "pageTitle"))
-        labels.addWidget(
-            text_label("核对扫描结果，再决定每组要保留的图像。", "muted", wrap=True)
+        layout.addWidget(
+            PageHeader("去重审核", "核对扫描结果，再决定每组要保留的图像。")
         )
-        layout.addLayout(labels)
 
-        panel, summary = _panel("待处理结果")
+        summary_card = SurfaceCard("待处理结果")
+        summary = summary_card.body_layout
         metrics = QHBoxLayout()
         metrics.setSpacing(12)
         self._groups_number = text_label("0", "metric")
@@ -208,10 +226,10 @@ class DedupeWorkspace(QObject):
             ("重复组", self._groups_number),
             ("组内图像", self._images_number),
         ):
-            metric, metric_layout = _panel(caption, "metricPanel")
+            metric_card = SurfaceCard(caption, object_name="metricPanel")
             value.setAccessibleName(caption)
-            metric_layout.insertWidget(0, value)
-            metrics.addWidget(metric, 1)
+            metric_card.body_layout.insertWidget(0, value)
+            metrics.addWidget(metric_card, 1)
         summary.addLayout(metrics)
 
         self._review_status = text_label("", "muted", wrap=True)
@@ -223,16 +241,14 @@ class DedupeWorkspace(QObject):
         self._delete_progress_label.hide()
         summary.addWidget(self._delete_progress_label)
 
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
+        actions = FlowLayout(h_spacing=8, v_spacing=6)
         self.review_btn = text_button("人工审核", "primaryButton")
         self.delete_btn = text_button("自动删重…", "dangerButton")
-        scan_page_btn = text_button("前往扫描")
+        scan_page_btn = text_button("前往扫描", icon_name="scan")
         for action in (self.review_btn, self.delete_btn, scan_page_btn):
             actions.addWidget(action)
-        actions.addStretch(1)
         summary.addLayout(actions)
-        layout.addWidget(panel)
+        layout.addWidget(summary_card)
         layout.addStretch(1)
 
         self.review_btn.clicked.connect(self.open_reviewer)
@@ -244,15 +260,15 @@ class DedupeWorkspace(QObject):
         panel = QFrame()
         panel.setObjectName("taskPanel")
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(20, 12, 20, 12)
-        layout.setSpacing(6)
+        layout.setContentsMargins(16, 8, 16, 8)
+        layout.setSpacing(4)
         topline = QHBoxLayout()
         self.status = text_label("就绪", "statusMain")
         self.total_eta = text_label("", "muted")
         topline.addWidget(self.status)
         topline.addStretch(1)
         topline.addWidget(self.total_eta)
-        self._review_jump = text_button("查看待审核")
+        self._review_jump = text_button("查看待审核", icon_name="review")
         self._review_jump.clicked.connect(self.jump_to_review.emit)
         topline.addWidget(self._review_jump)
         self._review_jump.hide()
@@ -267,6 +283,23 @@ class DedupeWorkspace(QObject):
         self.status_meta = text_label("添加扫描目录后即可开始。", "statusMeta", wrap=True)
         layout.addWidget(self.status_meta)
         return panel
+
+    def _show_folder_menu(self, pos: QPoint) -> None:
+        item = self.folder_list.itemAt(pos)
+        if item is not None and not item.isSelected():
+            self.folder_list.setCurrentItem(item)
+        selected = self.folder_list.selectedItems()
+        if not selected:
+            return
+        menu = QMenu(self.folder_list)
+        open_act = menu.addAction("打开文件夹")
+        open_act.triggered.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(selected[0].text()))
+        )
+        remove_act = menu.addAction("移除选中")
+        remove_act.setEnabled(not self._task_busy)
+        remove_act.triggered.connect(self.remove_folder)
+        menu.exec(self.folder_list.viewport().mapToGlobal(pos))
 
     def set_move_to_recycle_bin(self, enabled: bool) -> None:
         self.settings.move_to_recycle_bin = enabled
@@ -301,26 +334,44 @@ class DedupeWorkspace(QObject):
         self._folders.setCurrentIndex(0 if count else 1)
         self._update_action_states()
 
-    def add_folder(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self.parent_widget, "选择图像文件夹")
-        if not folder:
+    def _add_folders(self, paths: list[Path]) -> None:
+        if self._task_busy:
             return
         existing = {
             self.folder_list.item(i).text() for i in range(self.folder_list.count())
         }
-        if folder not in existing:
-            item = QListWidgetItem(folder)
-            item.setToolTip(folder)
-            self.folder_list.addItem(item)
+        added = 0
+        for path in paths:
+            if not path.is_dir():
+                continue
+            folder = str(path)
+            if folder not in existing:
+                existing.add(folder)
+                item = QListWidgetItem(folder)
+                item.setToolTip(folder)
+                self.folder_list.addItem(item)
+                added += 1
+                self.logger.info("Dedupe folder added: %s", folder)
+        if added:
             self._update_folder_count()
-            self.logger.info("Dedupe folder added: %s", folder)
+
+    def add_folder(self) -> None:
+        if self._task_busy:
+            return
+        folder = QFileDialog.getExistingDirectory(self.parent_widget, "选择图像文件夹")
+        if folder:
+            self._add_folders([Path(folder)])
 
     def remove_folder(self) -> None:
+        if self._task_busy:
+            return
         for item in self.folder_list.selectedItems():
             self.folder_list.takeItem(self.folder_list.row(item))
         self._update_folder_count()
 
     def clear_folders(self) -> None:
+        if self._task_busy:
+            return
         self.folder_list.clear()
         self._update_folder_count()
 
@@ -595,7 +646,8 @@ class DedupeWorkspace(QObject):
             self.refresh_stats()
             return
         mode = "移入回收站" if self.settings.move_to_recycle_bin else "永久删除"
-        answer = QMessageBox.question(
+        confirm_btn_text = "自动移入回收站" if self.settings.move_to_recycle_bin else "自动永久删除"
+        if not confirm_destructive(
             self.parent_widget,
             "确认自动删重",
             f"将处理剩余 {groups} 组："
@@ -603,10 +655,8 @@ class DedupeWorkspace(QObject):
             f"其余{mode}。\n"
             "建议重要素材先使用人工审核器。\n\n"
             "是否继续？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
+            confirm_btn_text,
+        ):
             return
 
         self._set_task_busy(True)

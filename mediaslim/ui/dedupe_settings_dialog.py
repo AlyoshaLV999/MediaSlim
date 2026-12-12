@@ -8,13 +8,13 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QDoubleSpinBox,
     QFormLayout,
-    QFrame,
     QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
 from mediaslim.dedupe.config import DedupeSettings
+from mediaslim.ui.components import PageHeader, SurfaceCard
 from mediaslim.ui.theme import page_scroll, text_label
 
 
@@ -32,9 +32,12 @@ class DedupeSettingsDialog(QDialog):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(20, 16, 20, 16)
         outer.setSpacing(12)
-        outer.addWidget(text_label("图像去重高级对比参数", "pageTitle"))
         outer.addWidget(
-            text_label("保存后的参数会用于下一次重复图像扫描。", "muted", wrap=True)
+            PageHeader(
+                "图像去重对比参数",
+                "保存后的参数会用于下一次重复图像扫描。",
+                compact=True,
+            )
         )
 
         content = QWidget()
@@ -64,29 +67,34 @@ class DedupeSettingsDialog(QDialog):
 
         outer.addWidget(page_scroll(content), 1)
         buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Save
+            QDialogButtonBox.StandardButton.RestoreDefaults
+            | QDialogButtonBox.StandardButton.Save
             | QDialogButtonBox.StandardButton.Cancel
         )
+        restore = buttons.button(QDialogButtonBox.StandardButton.RestoreDefaults)
+        restore.setText("恢复默认")
+        restore.clicked.connect(self.restore_defaults)
         save = buttons.button(QDialogButtonBox.StandardButton.Save)
         save.setText("保存")
         save.setObjectName("primaryButton")
-        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        cancel = buttons.button(QDialogButtonBox.StandardButton.Cancel)
+        cancel.setText("取消")
+        for btn in buttons.buttons():
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         outer.addWidget(buttons)
 
     @staticmethod
     def _section(body: QVBoxLayout, name: str) -> QFormLayout:
-        panel = QFrame()
-        panel.setObjectName("panel")
-        form = QFormLayout(panel)
-        form.setContentsMargins(14, 12, 14, 12)
+        card = SurfaceCard(name, margins=(14, 12, 14, 12), spacing=8)
+        form = QFormLayout()
         form.setHorizontalSpacing(16)
         form.setVerticalSpacing(6)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.FieldsStayAtSizeHint)
-        form.addRow(text_label(name, "sectionTitle"))
-        body.addWidget(panel)
+        card.body_layout.addLayout(form)
+        body.addWidget(card)
         return form
 
     def _add(
@@ -132,6 +140,12 @@ class DedupeSettingsDialog(QDialog):
         widget.setSuffix(suffix)
         widget.setValue(float(getattr(self.settings, key)))
         self._add(form, key, label, widget)
+
+    def restore_defaults(self) -> None:
+        """Reset all fields to machine-appropriate defaults."""
+        defaults = DedupeSettings.default_for_machine()
+        for key, widget in self.controls.items():
+            widget.setValue(getattr(defaults, key))
 
     def apply(self) -> None:
         """Transfer the accepted form values to the caller's settings draft."""
